@@ -4,7 +4,7 @@ Thanks for helping improve `hashavatar-website`.
 
 ## Development
 
-Use Rust 1.97 or newer.
+Use Rust 1.100 or newer.
 
 ```bash
 scripts/checks.sh
