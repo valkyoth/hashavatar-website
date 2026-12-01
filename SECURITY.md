@@ -2,7 +2,8 @@
 
 ## Supported Versions
 
-Security fixes are expected for the latest published `1.1.x` release.
+Security fixes are provided for the latest published `1.3.x` release.
+Older release lines are unsupported unless explicitly listed here.
 
 ## Reporting a Vulnerability
 
