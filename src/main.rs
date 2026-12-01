@@ -1675,7 +1675,7 @@ async fn og_png(
     if let Err(response) =
         enforce_limits(&state, &headers, peer_addr.ip(), RateLimitRoute::OgImage).await
     {
-        return response;
+        return *response;
     }
 
     let title_id = query
@@ -1860,7 +1860,7 @@ async fn telemetry_gate(State(state): State<AppState>, request: Request, next: N
     )
     .await
     {
-        return response;
+        return *response;
     }
 
     next.run(request).await
@@ -2238,7 +2238,7 @@ impl Metrics {
     fn observe_generation(&self, duration: Duration) {
         let millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         self.generation_millis_total
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 Some(current.saturating_add(millis))
             })
             .ok();
@@ -2271,7 +2271,7 @@ async fn enforce_limits(
     headers: &HeaderMap,
     peer_ip: IpAddr,
     route: RateLimitRoute,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let ip = client_ip(headers, peer_ip, &state.trusted_proxies);
     let key = rate_limit_key(route, &ip);
     match state.rate_limiter.check(key, route.limit()).await {
@@ -2303,7 +2303,7 @@ async fn enforce_limits(
                     .unwrap_or_else(|_| HeaderValue::from_static("60")),
             );
             apply_no_store(response.headers_mut());
-            Err(response)
+            Err(Box::new(response))
         }
     }
 }
@@ -2436,7 +2436,7 @@ async fn query_avatar(
         RateLimitRoute::Avatar
     };
     if let Err(response) = enforce_limits(&state, &headers, peer_addr.ip(), route).await {
-        return response;
+        return *response;
     }
     serve_avatar(state, request).await
 }
@@ -2460,7 +2460,7 @@ async fn query_avatar_link(
     )
     .await
     {
-        return response;
+        return *response;
     }
     serve_avatar_link(state, request).await
 }
@@ -2502,7 +2502,7 @@ async fn path_avatar(
     if let Err(response) =
         enforce_limits(&state, &headers, peer_addr.ip(), RateLimitRoute::Avatar).await
     {
-        return response;
+        return *response;
     }
     serve_avatar(state, request).await
 }
@@ -2512,7 +2512,7 @@ async fn serve_avatar(state: AppState, request: AvatarRequest) -> Response {
     let started = Instant::now();
     let asset = match generate_avatar_asset(request.clone()).await {
         Ok(asset) => asset,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
 
     state
@@ -2574,7 +2574,7 @@ async fn serve_avatar_link(state: AppState, request: AvatarRequest) -> Response 
     let started = Instant::now();
     let asset = match generate_avatar_asset(request.clone()).await {
         Ok(asset) => asset,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let elapsed = started.elapsed();
     state.metrics.observe_generation(elapsed);
@@ -2608,20 +2608,20 @@ async fn serve_avatar_link(state: AppState, request: AvatarRequest) -> Response 
     }
 }
 
-async fn generate_avatar_asset(request: AvatarRequest) -> Result<AvatarAsset, Response> {
+async fn generate_avatar_asset(request: AvatarRequest) -> Result<AvatarAsset, Box<Response>> {
     let render_permit = RENDER_SLOTS
         .clone()
         .try_acquire_owned()
-        .map_err(|_| server_busy())?;
+        .map_err(|_| Box::new(server_busy()))?;
     let render = tokio::task::spawn_blocking(move || {
         let _render_permit = render_permit;
         build_avatar_asset(&request)
     });
     match tokio::time::timeout(Duration::from_millis(AVATAR_TIMEOUT_MS), render).await {
         Ok(Ok(Ok(asset))) => Ok(asset),
-        Ok(Ok(Err(message))) => Err(bad_request(&message)),
-        Ok(Err(error)) => Err(internal_error(error)),
-        Err(_) => Err(request_timeout("avatar generation timed out")),
+        Ok(Ok(Err(message))) => Err(Box::new(bad_request(&message))),
+        Ok(Err(error)) => Err(Box::new(internal_error(error))),
+        Err(_) => Err(Box::new(request_timeout("avatar generation timed out"))),
     }
 }
 
@@ -6830,7 +6830,7 @@ mod tests {
     }
 
     #[test]
-    fn build_avatar_asset_renders_webp_with_hashavatar_1_3_0() {
+    fn build_avatar_asset_renders_webp_with_hashavatar() {
         let request = test_avatar_request(AvatarRequestFormat::Webp);
         let asset = build_avatar_asset(&request).expect("webp avatar should render");
 
