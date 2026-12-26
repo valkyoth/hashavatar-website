@@ -20,7 +20,10 @@ target_port = 443
 max_request_header_bytes = "64KiB"
 max_uri_bytes = "8KiB"
 max_request_headers = 100
-max_request_body_bytes = "4KiB"
+# Fluxheim 1.8.3 also uses this ceiling for buffered upstream responses.
+# Keep room for HTML and images; cap forwarded requests on the route below.
+max_request_body_bytes = "256KiB"
+max_buffered_request_body_bytes = "16MiB"
 
 [logging]
 level = "info"
@@ -114,7 +117,12 @@ enabled = true
 cert_path = "/etc/fluxheim/tls/hashavatar.app/fullchain.pem"
 key_path = "/etc/fluxheim/tls/hashavatar.app/privkey.pem"
 
-[vhosts.proxy]
+[[vhosts.routes]]
+name = "website"
+path_prefix = "/"
+max_request_body_bytes = "4KiB"
+
+[vhosts.routes.proxy]
 upstreams = ["hashavatar:8080"]
 upstream_tls = false
 connect_timeout_secs = 5

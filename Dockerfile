@@ -1,15 +1,19 @@
-FROM rust:1.100.1@sha256:a3bc561ec852be20425a44271bb91b77669b42e6a46e6798b3e1d4d7f4666674 AS build
+FROM rust:1.100.1@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS build
 WORKDIR /app
+
+# The official builder image can lag behind stable Rust.
+COPY rust-toolchain.toml ./
+RUN rustup toolchain install --profile minimal --no-self-update
 
 COPY Cargo.toml Cargo.lock ./
 COPY config ./config
 COPY src ./src
 
-RUN cargo build --release \
+RUN cargo build --release --locked \
     && cp target/release/hashavatar-website /usr/local/bin/hashavatar-website \
     && rm -rf target /usr/local/cargo/registry /usr/local/cargo/git
 
-FROM cgr.dev/chainguard/wolfi-base:latest@sha256:f451ed0bb366a673c00f8c785c525714aee443096c7e2376b7b98aa0b74c88d7
+FROM cgr.dev/chainguard/wolfi-base:latest@sha256:0832f44406b8c9adac5783a829e2cae1daa7a7f32f56e61135f13151995385fc
 RUN addgroup -S appuser \
     && adduser -S -D -H -u 10001 -G appuser appuser
 WORKDIR /app

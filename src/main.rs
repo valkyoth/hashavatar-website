@@ -5,23 +5,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use aws_config::{BehaviorVersion, Region};
-use aws_sdk_s3::Client as S3Client;
-use aws_sdk_s3::config::Builder as S3ConfigBuilder;
-use aws_sdk_s3::presigning::PresigningConfig;
-use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::ServerSideEncryption;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use hashavatar::{
-    AVATAR_STYLE_VERSION, AvatarAccessory, AvatarBackground, AvatarColor, AvatarExpression,
-    AvatarIdentity, AvatarKind, AvatarNamespace, AvatarOptions, AvatarOutputFormat,
-    AvatarRequest as HashavatarRequest, AvatarShape, AvatarSpec, AvatarStyleOptions,
-    PreparedAvatar, SemanticEncodedAssetKey,
+    AccessoryStack, AvatarAccessory, AvatarBackground, AvatarExpression, AvatarIdentity,
+    AvatarKind, AvatarPalette as AvatarColor, AvatarRequest as HashavatarRequest, AvatarShape,
+    AvatarStyle, PreparedAvatar, StyleResolutionPolicy,
+    formats::{AvatarOutputFormat, EncodedAvatar, encode},
 };
 use image::{GenericImage, ImageBuffer, Rgba, RgbaImage};
 use ipnet::IpNet;
@@ -43,14 +37,16 @@ const SITE_URL: &str = "https://hashavatar.app";
 const REPOSITORY_URL: &str = "https://github.com/valkyoth/hashavatar-website";
 const CRATE_URL: &str = "https://crates.io/crates/hashavatar/";
 const DEFAULT_NAMESPACE_TENANT: &str = "public";
-const DEFAULT_NAMESPACE_STYLE: &str = "v2";
+// This namespace tracks the artwork contract, not the package version.
+const DEFAULT_NAMESPACE_STYLE: &str = "v2-alpha5";
 const DEFAULT_HASH_ALGORITHM: &str = "sha512";
-const DEFAULT_ACCESSORY: AvatarAccessory = AvatarAccessory::None;
+const DEFAULT_SIZE: u32 = 256;
+const DEFAULT_ACCESSORY: Option<AvatarAccessory> = None;
 const DEFAULT_COLOR: AvatarColor = AvatarColor::Default;
 const DEFAULT_EXPRESSION: AvatarExpression = AvatarExpression::Default;
 const DEFAULT_SHAPE: AvatarShape = AvatarShape::Square;
 const AVATAR_TIMEOUT_MS: u64 = 3_000;
-const STORAGE_TIMEOUT_MS: u64 = 5_000;
+const OG_TIMEOUT_MS: u64 = AVATAR_TIMEOUT_MS * 3;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_RATE_LIMIT_BUCKETS: usize = 65_536;
 const RATE_LIMIT_SHARDS: usize = 64;
@@ -61,9 +57,7 @@ const MAX_SIZE: u32 = 1024;
 const MAX_ID_BYTES: usize = 512;
 const MAX_NAMESPACE_COMPONENT_BYTES: usize = 64;
 const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024;
-const DEFAULT_S3_PRESIGN_TTL_SECONDS: u64 = 900;
-const MIN_S3_PRESIGN_TTL_SECONDS: u64 = 60;
-const MAX_S3_PRESIGN_TTL_SECONDS: u64 = 604_800;
+const AVATAR_ENDPOINT: &str = "/v1/avatar.webp";
 const PRESET_PAGE_SIZE: usize = 12;
 const INVALID_NAMESPACE_MESSAGE: &str = "invalid namespace: tenant and style_version must be 1-64 ASCII letters, digits, hyphens, or underscores";
 const INVALID_HASH_ALGORITHM_MESSAGE: &str = "unsupported hash algorithm: expected sha512";
@@ -75,8 +69,6 @@ const INVALID_AVATAR_COLOR_MESSAGE: &str = "unsupported avatar color";
 const INVALID_AVATAR_EXPRESSION_MESSAGE: &str = "unsupported avatar expression";
 const INVALID_AVATAR_SHAPE_MESSAGE: &str = "unsupported avatar shape";
 const INVALID_AVATAR_RENDER_MESSAGE: &str = "avatar generation failed";
-const INDEX_SCRIPT_SHA256: &str = "'sha256-7gjoUnTfcILxVkX3DugGXgaAEhWr+Pn91S0M+2HGQTs='";
-const INDEX_SCRIPT_SHA256_COMPAT: &str = "'sha256-ZswfTY7H35rbv8WC7NXBoiC7WNu86vSzCDChNWwZZDM='";
 const OTEL_SERVICE_NAME: &str = "hashavatar-website";
 const COUNTRY_UNKNOWN: &str = "unknown";
 const MAX_VISIBLE_SECONDS: u64 = 86_400;
@@ -686,24 +678,12 @@ fn split_locale_path(path: &str) -> (&'static Locale, String) {
     (default_locale(), clean.to_string())
 }
 
+#[derive(Clone)]
 struct AppState {
-    storage: Option<Arc<S3Storage>>,
     trusted_proxies: TrustedProxies,
     rate_limiter: RateLimiter,
     metrics: Metrics,
     observability: Observability,
-}
-
-impl Clone for AppState {
-    fn clone(&self) -> Self {
-        Self {
-            storage: self.storage.clone(),
-            trusted_proxies: self.trusted_proxies.clone(),
-            rate_limiter: self.rate_limiter.clone(),
-            metrics: self.metrics.clone(),
-            observability: self.observability.clone(),
-        }
-    }
 }
 
 #[tokio::main]
@@ -719,7 +699,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (observability, telemetry_guard) = Observability::from_env(env!("CARGO_PKG_VERSION"));
 
     let state = AppState {
-        storage: S3Storage::from_env().await?.map(Arc::new),
         trusted_proxies: TrustedProxies::from_env()?,
         rate_limiter: RateLimiter::default(),
         metrics: Metrics::default(),
@@ -741,19 +720,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn app_router(state: AppState) -> Router {
-    Router::new()
+    let generator = Router::new()
         .route("/", get(index))
-        .route("/help", get(help_page))
-        .route("/docs", get(docs_page))
-        .route("/docs/openapi.json", get(openapi_json))
-        .route("/terms", get(terms_page))
-        .route("/privacy", get(privacy_page))
         .route("/{locale}", get(localized_index))
         .route("/{locale}/", get(localized_index))
+        .route_layer(middleware::from_fn_with_state(
+            HtmlPage::Generator,
+            add_page_nonce,
+        ));
+    let info = Router::new()
+        .route("/help", get(help_page))
+        .route("/docs", get(docs_page))
+        .route("/terms", get(terms_page))
+        .route("/privacy", get(privacy_page))
         .route("/{locale}/help", get(localized_help_page))
         .route("/{locale}/docs", get(localized_docs_page))
         .route("/{locale}/terms", get(localized_terms_page))
         .route("/{locale}/privacy", get(localized_privacy_page))
+        .route_layer(middleware::from_fn_with_state(
+            HtmlPage::Info,
+            add_page_nonce,
+        ));
+
+    generator
+        .merge(info)
+        .route("/docs/openapi.json", get(openapi_json))
         .route("/robots.txt", get(robots_txt))
         .route("/sitemap.xml", get(sitemap_xml))
         .route("/favicon.svg", get(favicon_svg))
@@ -771,7 +762,7 @@ fn app_router(state: AppState) -> Router {
             post(telemetry_avatar_generate),
         )
         .route("/v1/avatar", get(query_avatar))
-        .route("/v1/avatar/link", get(query_avatar_link))
+        .route(AVATAR_ENDPOINT, get(query_avatar))
         .route("/avatar/{kind}/{identity}/{format}", get(path_avatar))
         .with_state(state.clone())
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
@@ -1019,10 +1010,7 @@ fn init_otel_metrics(
         .with_protocol(Protocol::HttpBinary);
     if let Some(endpoint) = otlp_endpoint_from_env() {
         if !otlp_endpoint_is_secure_or_local(&endpoint) {
-            return Err(format!(
-                "refusing non-local plaintext OTLP endpoint {endpoint}; use HTTPS for remote collectors"
-            )
-            .into());
+            return Err("invalid OTLP endpoint; use HTTPS for remote collectors and omit credentials and fragments".into());
         }
         exporter_builder = exporter_builder.with_endpoint(endpoint);
     }
@@ -1066,29 +1054,18 @@ fn otlp_endpoint_from_env() -> Option<String> {
 }
 
 fn otlp_endpoint_is_secure_or_local(endpoint: &str) -> bool {
-    let endpoint = endpoint.trim().to_ascii_lowercase();
-    if endpoint.starts_with("https://") {
-        return true;
-    }
-
-    let Some(authority_and_path) = endpoint.strip_prefix("http://") else {
+    let Ok(url) = url::Url::parse(endpoint.trim()) else {
         return false;
     };
-    let authority = authority_and_path
-        .split_once('/')
-        .map_or(authority_and_path, |(authority, _path)| authority);
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split_once(']').map_or(authority, |(host, _port)| host)
-    } else {
-        authority
-            .split_once(':')
-            .map_or(authority, |(host, _port)| host)
-    };
-
-    host == "localhost"
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| normalize_ip(ip).is_loopback())
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    match (url.scheme(), url.host()) {
+        ("https", Some(_)) | ("http", Some(url::Host::Domain("localhost"))) => true,
+        ("http", Some(url::Host::Ipv4(ip))) => ip.is_loopback(),
+        ("http", Some(url::Host::Ipv6(ip))) => normalize_ip(ip.into()).is_loopback(),
+        _ => false,
+    }
 }
 
 fn parse_env_switch(value: &str) -> Option<bool> {
@@ -1121,7 +1098,7 @@ fn normalize_route(path: &str) -> String {
         "healthz" => "/healthz".to_string(),
         "metrics" => "/metrics".to_string(),
         "v1/avatar" => "/v1/avatar".to_string(),
-        "v1/avatar/link" => "/v1/avatar/link".to_string(),
+        "v1/avatar.webp" => AVATAR_ENDPOINT.to_string(),
         value if value.starts_with("avatar/") => "/avatar/:kind/:identity/:format".to_string(),
         value if value.starts_with("telemetry/") => "/telemetry/:event".to_string(),
         _ => "unknown".to_string(),
@@ -1134,7 +1111,7 @@ fn section_for_path(path: &str) -> &'static str {
         "/" => "home",
         "/help" | "/docs" | "/docs/openapi.json" => "docs",
         "/terms" | "/privacy" => "legal",
-        "/v1/avatar" | "/v1/avatar/link" | "/avatar/:kind/:identity/:format" => "avatar",
+        "/v1/avatar" | AVATAR_ENDPOINT | "/avatar/:kind/:identity/:format" => "avatar",
         "/og.png" => "preview",
         "/robots.txt" | "/sitemap.xml" | "/favicon.svg" | "/site.webmanifest" => "static",
         "/healthz" | "/metrics" => "ops",
@@ -1179,7 +1156,7 @@ fn is_allowed_visible_section(section: &str) -> bool {
 struct AvatarTelemetryStyle {
     kind: AvatarKind,
     background: AvatarBackground,
-    accessory: AvatarAccessory,
+    accessory: Option<AvatarAccessory>,
     color: AvatarColor,
     expression: AvatarExpression,
     shape: AvatarShape,
@@ -1205,7 +1182,7 @@ fn avatar_style_attributes(route: &'static str, style: &AvatarTelemetryStyle) ->
         KeyValue::new("route", route),
         KeyValue::new("kind", style.kind.as_str()),
         KeyValue::new("background", style.background.as_str()),
-        KeyValue::new("accessory", style.accessory.as_str()),
+        KeyValue::new("accessory", accessory_name(style.accessory)),
         KeyValue::new("color", style.color.as_str()),
         KeyValue::new("expression", style.expression.as_str()),
         KeyValue::new("shape", style.shape.as_str()),
@@ -1235,59 +1212,78 @@ fn generate_csp_nonce() -> Result<CspNonce, getrandom::Error> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes)?;
 
-    let mut nonce = String::with_capacity(32);
+    Ok(CspNonce(hex_string(&bytes)))
+}
+
+fn hex_string(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        nonce.push_str(&format!("{byte:02x}"));
+        hex.push(DIGITS[usize::from(byte >> 4)] as char);
+        hex.push(DIGITS[usize::from(byte & 0x0f)] as char);
     }
-    Ok(CspNonce(nonce))
+    hex
 }
 
 fn content_security_policy(nonce: &CspNonce) -> String {
     format!(
-        "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data:; style-src 'self' 'nonce-{nonce}'; script-src 'self' 'nonce-{nonce}' {script_hash} {script_hash_compat}; connect-src 'self'; form-action 'self'",
+        "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data:; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; connect-src 'self'; form-action 'self'",
         nonce = nonce.as_str(),
-        script_hash = INDEX_SCRIPT_SHA256,
-        script_hash_compat = INDEX_SCRIPT_SHA256_COMPAT,
     )
 }
 
 fn static_content_security_policy() -> &'static str {
-    "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'"
+    "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 }
 
-async fn add_security_headers(mut request: Request, next: Next) -> Response {
-    let csp_nonce = if route_uses_inline_html(request.uri().path()) {
-        let nonce = match generate_csp_nonce() {
-            Ok(nonce) => nonce,
-            Err(error) => return secure_rng_failure(error),
-        };
-        request.extensions_mut().insert(nonce.clone());
-        Some(nonce)
-    } else {
-        None
+#[derive(Clone, Copy)]
+enum HtmlPage {
+    Generator,
+    Info,
+}
+
+// Only the HTML routes need a nonce. Pass it back to the outer header layer
+// so the document and its policy always use the same value.
+async fn add_page_nonce(
+    State(page): State<HtmlPage>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let nonce = match generate_csp_nonce() {
+        Ok(nonce) => nonce,
+        Err(error) => return secure_rng_failure(error),
     };
-
+    request.extensions_mut().insert(nonce.clone());
     let mut response = next.run(request).await;
-    let is_html_response = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|content_type| content_type.starts_with("text/html"));
-    let csp = csp_nonce
-        .as_ref()
-        .map(content_security_policy)
-        .unwrap_or_else(|| static_content_security_policy().to_string());
-    apply_security_headers(response.headers_mut(), &csp, is_html_response);
-
+    if response.status().is_success() {
+        response.extensions_mut().insert((page, nonce));
+    }
     response
 }
 
-fn route_uses_inline_html(path: &str) -> bool {
-    let (_locale, slug) = split_locale_path(path);
-    matches!(slug.as_str(), "" | "help" | "docs" | "terms" | "privacy")
+async fn add_security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    // Include extractor rejections and missing routes, not just handler errors.
+    if response.status().is_client_error() || response.status().is_server_error() {
+        apply_no_store(response.headers_mut());
+    }
+    if let Some((page, nonce)) = response.extensions_mut().remove::<(HtmlPage, CspNonce)>() {
+        apply_security_headers(
+            response.headers_mut(),
+            &content_security_policy(&nonce),
+            Some(page),
+        );
+    } else {
+        apply_security_headers(
+            response.headers_mut(),
+            static_content_security_policy(),
+            None,
+        );
+    }
+    response
 }
 
-fn apply_security_headers(headers: &mut HeaderMap, csp: &str, is_html_response: bool) {
+fn apply_security_headers(headers: &mut HeaderMap, csp: &str, page: Option<HtmlPage>) {
     headers.insert(
         header::HeaderName::from_static("content-security-policy"),
         HeaderValue::from_str(csp).unwrap_or_else(|error| {
@@ -1295,11 +1291,15 @@ fn apply_security_headers(headers: &mut HeaderMap, csp: &str, is_html_response: 
             HeaderValue::from_static(static_content_security_policy())
         }),
     );
-    headers.insert(
-        header::HeaderName::from_static("permissions-policy"),
-        HeaderValue::from_static(
-            "camera=(), microphone=(), geolocation=(), payment=(), accelerometer=(), gyroscope=(), magnetometer=(), usb=(), serial=(), bluetooth=(), xr-spatial-tracking=(), clipboard-read=(), clipboard-write=(), screen-wake-lock=(), idle-detection=()",
-        ),
+    headers.insert("permissions-policy", HeaderValue::from_static(
+        "camera=(), microphone=(), geolocation=(), payment=(), accelerometer=(), gyroscope=(), magnetometer=(), usb=(), serial=(), xr-spatial-tracking=(), clipboard-read=(), screen-wake-lock=(), idle-detection=()",
+    ));
+    headers.append(
+        "permissions-policy",
+        HeaderValue::from_static(match page {
+            Some(HtmlPage::Generator) => "clipboard-write=(self)",
+            _ => "clipboard-write=()",
+        }),
     );
     headers.insert(
         header::HeaderName::from_static("referrer-policy"),
@@ -1321,11 +1321,8 @@ fn apply_security_headers(headers: &mut HeaderMap, csp: &str, is_html_response: 
         header::HeaderName::from_static("cross-origin-resource-policy"),
         HeaderValue::from_static("cross-origin"),
     );
-    if is_html_response {
-        headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store, max-age=0"),
-        );
+    if page.is_some() {
+        apply_no_store(headers);
         headers.insert(
             header::HeaderName::from_static("cross-origin-opener-policy"),
             HeaderValue::from_static("same-origin"),
@@ -1354,40 +1351,7 @@ fn is_loopback_peer(peer_addr: SocketAddr) -> bool {
 
 fn secure_rng_failure(error: getrandom::Error) -> Response {
     tracing::error!(%error, "secure RNG failure; refusing to generate CSP nonce");
-    let mut response = (StatusCode::SERVICE_UNAVAILABLE, INTERNAL_ERROR_MESSAGE).into_response();
-    let headers = response.headers_mut();
-    headers.insert(
-        header::HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static("default-src 'none'; base-uri 'none'; frame-ancestors 'none'"),
-    );
-    headers.insert(
-        header::HeaderName::from_static("permissions-policy"),
-        HeaderValue::from_static(
-            "camera=(), microphone=(), geolocation=(), payment=(), accelerometer=(), gyroscope=(), magnetometer=(), usb=(), serial=(), bluetooth=(), xr-spatial-tracking=(), clipboard-read=(), clipboard-write=(), screen-wake-lock=(), idle-detection=()",
-        ),
-    );
-    headers.insert(
-        header::HeaderName::from_static("referrer-policy"),
-        HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert(
-        header::HeaderName::from_static("x-content-type-options"),
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::HeaderName::from_static("x-frame-options"),
-        HeaderValue::from_static("DENY"),
-    );
-    headers.insert(
-        header::HeaderName::from_static("cross-origin-resource-policy"),
-        HeaderValue::from_static("cross-origin"),
-    );
-    headers.insert(
-        header::HeaderName::from_static("x-permitted-cross-domain-policies"),
-        HeaderValue::from_static("none"),
-    );
-    apply_no_store(headers);
-    response
+    no_store((StatusCode::SERVICE_UNAVAILABLE, INTERNAL_ERROR_MESSAGE))
 }
 
 async fn observe_request(State(state): State<AppState>, request: Request, next: Next) -> Response {
@@ -1413,7 +1377,6 @@ async fn index(
 ) -> Html<String> {
     Html(render_index_html(
         &csp_nonce,
-        state.storage.is_some(),
         state.observability.enabled(),
         i18n(default_locale()),
     ))
@@ -1473,7 +1436,6 @@ async fn localized_index(
     };
     Html(render_index_html(
         &csp_nonce,
-        state.storage.is_some(),
         state.observability.enabled(),
         i18n(locale),
     ))
@@ -1610,56 +1572,139 @@ async fn site_webmanifest() -> impl IntoResponse {
 }
 
 async fn metrics_json(State(state): State<AppState>) -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        Json(state.metrics.snapshot(state.storage.is_some())),
-    )
+    (StatusCode::OK, Json(state.metrics.snapshot()))
 }
 
 async fn openapi_json() -> impl IntoResponse {
     Json(openapi_document())
 }
 
+struct AvatarChoice {
+    name: &'static str,
+    default: &'static str,
+    values: Vec<&'static str>,
+}
+
+// Help and OpenAPI use the same options as the renderer and the demo.
+fn avatar_choices() -> [AvatarChoice; 8] {
+    let choice = |name, default, values| AvatarChoice {
+        name,
+        default,
+        values,
+    };
+    [
+        choice(
+            "algorithm",
+            DEFAULT_HASH_ALGORITHM,
+            vec![DEFAULT_HASH_ALGORITHM],
+        ),
+        choice(
+            "kind",
+            AvatarKind::Cat.as_str(),
+            AvatarKind::ALL.map(|kind| kind.as_str()).to_vec(),
+        ),
+        choice(
+            "background",
+            AvatarBackground::Themed.as_str(),
+            AvatarBackground::ALL.map(|bg| bg.as_str()).to_vec(),
+        ),
+        choice(
+            "accessory",
+            accessory_name(DEFAULT_ACCESSORY),
+            accessory_catalog_names(),
+        ),
+        choice(
+            "color",
+            DEFAULT_COLOR.as_str(),
+            AvatarColor::ALL.map(|color| color.as_str()).to_vec(),
+        ),
+        choice(
+            "expression",
+            DEFAULT_EXPRESSION.as_str(),
+            AvatarExpression::ALL
+                .map(|expression| expression.as_str())
+                .to_vec(),
+        ),
+        choice(
+            "shape",
+            DEFAULT_SHAPE.as_str(),
+            AvatarShape::ALL.map(|shape| shape.as_str()).to_vec(),
+        ),
+        choice("format", "webp", vec!["webp"]),
+    ]
+}
+
 fn openapi_document() -> serde_json::Value {
+    let identity = format!(
+        "Public identifier, 1-{MAX_ID_BYTES} UTF-8 bytes after trimming. Visible in the URL."
+    );
+    let namespace = |name, default| {
+        serde_json::json!({
+            "name": name, "in": "query",
+            "schema": {"type": "string", "default": default, "pattern": "^[A-Za-z0-9_-]+$",
+                       "maxLength": MAX_NAMESPACE_COMPONENT_BYTES}
+        })
+    };
+    let validator = serde_json::json!({
+        "name": "If-None-Match", "in": "header", "schema": {"type": "string"},
+        "description": "Supply a previous ETag to revalidate the cached WebP."
+    });
+    let mut parameters = vec![
+        serde_json::json!({
+            "name": "id", "in": "query", "description": identity,
+            "schema": {"type": "string", "default": DEFAULT_ID, "minLength": 1}
+        }),
+        namespace("tenant", DEFAULT_NAMESPACE_TENANT),
+        namespace("style_version", DEFAULT_NAMESPACE_STYLE),
+    ];
+    parameters.extend(avatar_choices().map(|choice| {
+        serde_json::json!({
+            "name": choice.name, "in": "query",
+            "schema": {"type": "string", "default": choice.default, "enum": choice.values}
+        })
+    }));
+    parameters.push(serde_json::json!({
+        "name": "size", "in": "query",
+        "schema": {"type": "integer", "minimum": MIN_SIZE, "maximum": MAX_SIZE, "default": DEFAULT_SIZE}
+    }));
+    parameters.push(validator.clone());
+    let responses = serde_json::json!({
+        "200": {"description": "WebP avatar", "content": {"image/webp": {}},
+                "headers": {"ETag": {"schema": {"type":"string"}}}},
+        "304": {"description": "Not modified"},
+        "400": {"description": "Invalid avatar parameters"},
+        "408": {"description": "Generation timed out"},
+        "429": {"description": "Rate limit exceeded"},
+        "500": {"description": "Internal server error"},
+        "503": {"description": "Server busy"}
+    });
+    let query = serde_json::json!({
+        "summary": "Generate a WebP avatar",
+        "parameters": parameters,
+        "responses": responses
+    });
     serde_json::json!({
         "openapi": "3.1.0",
         "info": {
             "title": "hashavatar.app API",
-            "version": AVATAR_STYLE_VERSION.to_string(),
-            "description": "Public procedural avatar API"
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "Public WebP avatars. All three image routes share one rate limit. Keep the full query string in cache keys."
         },
         "servers": [{ "url": SITE_URL }],
         "paths": {
-            "/v1/avatar": {
-                "get": {
-                    "summary": "Generate an avatar",
-                    "parameters": [
-                        {"name":"id","in":"query","schema":{"type":"string"}},
-                        {"name":"tenant","in":"query","schema":{"type":"string"}},
-                        {"name":"style_version","in":"query","schema":{"type":"string"}},
-                        {"name":"algorithm","in":"query","schema":{"type":"string","enum": ["sha512"]}},
-                        {"name":"kind","in":"query","schema":{"type":"string","enum": AvatarKind::ALL.iter().map(|kind| kind.as_str()).collect::<Vec<_>>()}},
-                        {"name":"background","in":"query","schema":{"type":"string","enum": AvatarBackground::ALL.iter().map(|background| background.as_str()).collect::<Vec<_>>()}},
-                        {"name":"accessory","in":"query","schema":{"type":"string","enum": AvatarAccessory::ALL.iter().map(|accessory| accessory.as_str()).collect::<Vec<_>>()}},
-                        {"name":"color","in":"query","schema":{"type":"string","enum": AvatarColor::ALL.iter().map(|color| color.as_str()).collect::<Vec<_>>()}},
-                        {"name":"expression","in":"query","schema":{"type":"string","enum": AvatarExpression::ALL.iter().map(|expression| expression.as_str()).collect::<Vec<_>>()}},
-                        {"name":"shape","in":"query","schema":{"type":"string","enum": AvatarShape::ALL.iter().map(|shape| shape.as_str()).collect::<Vec<_>>()}},
-                        {"name":"format","in":"query","schema":{"type":"string","enum":["webp"]}},
-                        {"name":"size","in":"query","schema":{"type":"integer","minimum": MIN_SIZE, "maximum": MAX_SIZE}}
-                    ],
-                    "responses": {"200":{"description":"Avatar asset"}}
-                }
-            },
-            "/v1/avatar/link": {
-                "get": {
-                    "summary": "Persist to object storage and return a signed link",
-                    "responses": {"200":{"description":"Signed link metadata"}}
-                }
-            },
+            (AVATAR_ENDPOINT): {"get": query},
+            "/v1/avatar": {"get": query},
             "/avatar/{kind}/{identity}/{format}": {
                 "get": {
                     "summary": "Path-style avatar URL",
-                    "responses": {"200":{"description":"Avatar asset"}}
+                    "description": format!("Uses the default style, tenant {DEFAULT_NAMESPACE_TENANT}, style_version {DEFAULT_NAMESPACE_STYLE} and size {DEFAULT_SIZE}."),
+                    "parameters": [
+                        {"name":"kind","in":"path","required":true,"schema":{"type":"string","enum":AvatarKind::ALL.map(|kind| kind.as_str())}},
+                        {"name":"identity","in":"path","required":true,"description":identity,"schema":{"type":"string","minLength":1}},
+                        {"name":"format","in":"path","required":true,"schema":{"type":"string","enum":["webp"]}},
+                        validator
+                    ],
+                    "responses": responses
                 }
             },
         }
@@ -1719,13 +1764,12 @@ async fn og_png(
         let _render_permit = render_permit;
         build_og_png_bytes(&title_id, &tenant, &style_version, lead_kind)
     });
-    let bytes =
-        match tokio::time::timeout(Duration::from_millis(AVATAR_TIMEOUT_MS * 3), render).await {
-            Ok(Ok(Ok(bytes))) => bytes,
-            Ok(Ok(Err(error))) => return error.into_response(),
-            Ok(Err(error)) => return internal_error(error),
-            Err(_) => return request_timeout("Open Graph image generation timed out"),
-        };
+    let bytes = match tokio::time::timeout(Duration::from_millis(OG_TIMEOUT_MS), render).await {
+        Ok(Ok(Ok(bytes))) => bytes,
+        Ok(Ok(Err(error))) => return error.into_response(),
+        Ok(Err(error)) => return internal_error(error),
+        Err(_) => return request_timeout("Open Graph image generation timed out"),
+    };
 
     (
         StatusCode::OK,
@@ -1758,11 +1802,6 @@ fn build_og_png_bytes(
     style_version: &str,
     lead_kind: AvatarKind,
 ) -> Result<Vec<u8>, OgPngError> {
-    let namespace = AvatarNamespace::new(tenant, style_version)
-        .map_err(|_| OgPngError::BadRequest(INVALID_NAMESPACE_MESSAGE))?;
-    let spec = AvatarSpec::new(220, 220, 0)
-        .map_err(|_| OgPngError::BadRequest(INVALID_AVATAR_RENDER_MESSAGE))?;
-
     let mut canvas: RgbaImage = ImageBuffer::from_pixel(1200, 630, Rgba([251, 246, 238, 255]));
     draw_rect(&mut canvas, 0, 0, 1200, 630, Rgba([242, 236, 228, 255]));
     draw_circle(&mut canvas, 160, 140, 180, Rgba([255, 214, 170, 180]));
@@ -1772,21 +1811,30 @@ fn build_og_png_bytes(
         .into_iter()
         .enumerate()
     {
-        let identity = AvatarIdentity::new_with_namespace(namespace, title_id)
+        let identity = AvatarIdentity::with_namespace(tenant, style_version, title_id)
             .map_err(|_| OgPngError::BadRequest(INVALID_AVATAR_RENDER_MESSAGE))?;
-        let avatar = HashavatarRequest::builder(identity)
-            .spec(spec)
-            .options(AvatarOptions::new(
-                kind,
-                if idx == 1 {
-                    AvatarBackground::White
-                } else {
-                    AvatarBackground::Themed
-                },
-            ))
+        let style = AvatarStyle::new(
+            kind,
+            if idx == 1 {
+                AvatarBackground::White
+            } else {
+                AvatarBackground::Themed
+            },
+            AvatarShape::Square,
+        );
+        let rendered = HashavatarRequest::builder(identity)
+            .size(220, 220)
+            .style(style)
             .prepare()
-            .and_then(|prepared| prepared.render().map_err(Into::into))
+            .and_then(|prepared| prepared.render_rgba())
             .map_err(|_| OgPngError::BadRequest(INVALID_AVATAR_RENDER_MESSAGE))?;
+        let avatar =
+            RgbaImage::from_raw(rendered.width(), rendered.height(), rendered.into_pixels())
+                .ok_or_else(|| {
+                    OgPngError::Internal(
+                        "canonical avatar dimensions did not match its pixels".to_string(),
+                    )
+                })?;
         overlay(&mut canvas, &avatar, 110 + idx as u32 * 260, 180)
             .map_err(|error| OgPngError::Internal(error.to_string()))?;
     }
@@ -1941,7 +1989,6 @@ fn is_allowed_click(kind: &str, target: &str) -> bool {
         ("github", "repository")
             | ("outbound", "crate")
             | ("action", "copy-url")
-            | ("action", "copy-signed-link")
             | ("action", "download")
             | ("action", "open-raw")
             | ("action", "preset-card")
@@ -1960,19 +2007,19 @@ fn avatar_telemetry_style_from_payload(
         return Err("invalid telemetry event");
     }
 
-    let kind = AvatarKind::from_str(&payload.kind).map_err(|_| "invalid telemetry event")?;
+    let kind = AvatarKind::from_avatar_name(&payload.kind).ok_or("invalid telemetry event")?;
     let background =
-        AvatarBackground::from_str(&payload.background).map_err(|_| "invalid telemetry event")?;
+        AvatarBackground::from_avatar_name(&payload.background).ok_or("invalid telemetry event")?;
     let mut accessory =
-        AvatarAccessory::from_str(&payload.accessory).map_err(|_| "invalid telemetry event")?;
-    let color = AvatarColor::from_str(&payload.color).map_err(|_| "invalid telemetry event")?;
+        parse_accessory_name(&payload.accessory).ok_or("invalid telemetry event")?;
+    let color = AvatarColor::from_avatar_name(&payload.color).ok_or("invalid telemetry event")?;
     let mut expression =
-        AvatarExpression::from_str(&payload.expression).map_err(|_| "invalid telemetry event")?;
-    let shape = AvatarShape::from_str(&payload.shape).map_err(|_| "invalid telemetry event")?;
+        AvatarExpression::from_avatar_name(&payload.expression).ok_or("invalid telemetry event")?;
+    let shape = AvatarShape::from_avatar_name(&payload.shape).ok_or("invalid telemetry event")?;
 
     let capabilities = kind.capabilities();
-    if !capabilities.supports_accessories() {
-        accessory = DEFAULT_ACCESSORY;
+    if accessory.is_some_and(|value| !capabilities.supports_accessory_slot(value.slot())) {
+        accessory = None;
     }
     if !capabilities.supports_expressions() {
         expression = DEFAULT_EXPRESSION;
@@ -1992,7 +2039,6 @@ fn avatar_telemetry_style_from_payload(
 #[derive(Clone, Copy)]
 enum RateLimitRoute {
     Avatar,
-    StorageLink,
     OgImage,
     Telemetry,
 }
@@ -2001,7 +2047,6 @@ impl RateLimitRoute {
     fn as_str(self) -> &'static str {
         match self {
             Self::Avatar => "avatar",
-            Self::StorageLink => "storage-link",
             Self::OgImage => "og-image",
             Self::Telemetry => "telemetry",
         }
@@ -2010,7 +2055,6 @@ impl RateLimitRoute {
     fn limit(self) -> u32 {
         match self {
             Self::Avatar => 240,
-            Self::StorageLink => 30,
             Self::OgImage => 60,
             Self::Telemetry => 120,
         }
@@ -2179,11 +2223,7 @@ impl RateLimiter {
 struct Metrics {
     requests_total: Arc<AtomicU64>,
     avatar_rendered_total: Arc<AtomicU64>,
-    avatar_link_total: Arc<AtomicU64>,
     limited_total: Arc<AtomicU64>,
-    storage_write_total: Arc<AtomicU64>,
-    storage_hit_total: Arc<AtomicU64>,
-    storage_redirect_total: Arc<AtomicU64>,
     generation_millis_total: Arc<AtomicU64>,
     format_webp_total: Arc<AtomicU64>,
     format_png_total: Arc<AtomicU64>,
@@ -2203,14 +2243,9 @@ fn stable_shard_hash(key: &str) -> u64 {
 struct MetricsSnapshot {
     requests_total: u64,
     avatar_rendered_total: u64,
-    avatar_link_total: u64,
     limited_total: u64,
-    storage_write_total: u64,
-    storage_hit_total: u64,
-    storage_redirect_total: u64,
     generation_millis_total: u64,
     formats: serde_json::Value,
-    s3_enabled: bool,
 }
 
 impl Metrics {
@@ -2244,15 +2279,11 @@ impl Metrics {
             .ok();
     }
 
-    fn snapshot(&self, s3_enabled: bool) -> MetricsSnapshot {
+    fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
             requests_total: self.requests_total.load(Ordering::Relaxed),
             avatar_rendered_total: self.avatar_rendered_total.load(Ordering::Relaxed),
-            avatar_link_total: self.avatar_link_total.load(Ordering::Relaxed),
             limited_total: self.limited_total.load(Ordering::Relaxed),
-            storage_write_total: self.storage_write_total.load(Ordering::Relaxed),
-            storage_hit_total: self.storage_hit_total.load(Ordering::Relaxed),
-            storage_redirect_total: self.storage_redirect_total.load(Ordering::Relaxed),
             generation_millis_total: self.generation_millis_total.load(Ordering::Relaxed),
             formats: serde_json::json!({
                 "webp": self.format_webp_total.load(Ordering::Relaxed),
@@ -2261,7 +2292,6 @@ impl Metrics {
                 "gif": self.format_gif_total.load(Ordering::Relaxed),
                 "svg": self.format_svg_total.load(Ordering::Relaxed),
             }),
-            s3_enabled,
         }
     }
 }
@@ -2430,39 +2460,12 @@ async fn query_avatar(
         Err(message) => return bad_request(&message),
     };
 
-    let route = if request.persist {
-        RateLimitRoute::StorageLink
-    } else {
-        RateLimitRoute::Avatar
-    };
-    if let Err(response) = enforce_limits(&state, &headers, peer_addr.ip(), route).await {
-        return *response;
-    }
-    serve_avatar(state, request).await
-}
-
-async fn query_avatar_link(
-    State(state): State<AppState>,
-    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Query(query): Query<AvatarQuery>,
-) -> Response {
-    let request = match AvatarRequest::from_query(query) {
-        Ok(request) => request,
-        Err(message) => return bad_request(&message),
-    };
-
-    if let Err(response) = enforce_limits(
-        &state,
-        &headers,
-        peer_addr.ip(),
-        RateLimitRoute::StorageLink,
-    )
-    .await
+    if let Err(response) =
+        enforce_limits(&state, &headers, peer_addr.ip(), RateLimitRoute::Avatar).await
     {
         return *response;
     }
-    serve_avatar_link(state, request).await
+    serve_avatar(state, request, &headers).await
 }
 
 async fn path_avatar(
@@ -2471,9 +2474,9 @@ async fn path_avatar(
     headers: HeaderMap,
     Path(path): Path<PathAvatar>,
 ) -> Response {
-    let kind = match AvatarKind::from_str(&path.kind) {
-        Ok(kind) => kind,
-        Err(_) => return bad_request("unsupported avatar kind"),
+    let kind = match AvatarKind::from_avatar_name(&path.kind) {
+        Some(kind) => kind,
+        None => return bad_request("unsupported avatar kind"),
     };
     let format = match AvatarRequestFormat::from_str(&path.format) {
         Ok(format) => format,
@@ -2491,9 +2494,7 @@ async fn path_avatar(
         expression: DEFAULT_EXPRESSION,
         shape: DEFAULT_SHAPE,
         format,
-        size: 256,
-        persist: false,
-        redirect: false,
+        size: DEFAULT_SIZE,
     };
     if let Err(message) = request.validate() {
         return bad_request(&message);
@@ -2504,10 +2505,14 @@ async fn path_avatar(
     {
         return *response;
     }
-    serve_avatar(state, request).await
+    serve_avatar(state, request, &headers).await
 }
 
-async fn serve_avatar(state: AppState, request: AvatarRequest) -> Response {
+async fn serve_avatar(
+    state: AppState,
+    request: AvatarRequest,
+    request_headers: &HeaderMap,
+) -> Response {
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
     let started = Instant::now();
     let asset = match generate_avatar_asset(request.clone()).await {
@@ -2528,87 +2533,24 @@ async fn serve_avatar(state: AppState, request: AvatarRequest) -> Response {
     let format_name = request.format.as_str();
     state.metrics.increment_format(format_name);
 
-    let etag = etag_for(&asset.cache_key);
+    let etag = etag_for(asset.bytes());
     let mut headers = cache_headers(&etag);
+    if matches_if_none_match(request_headers, &etag) {
+        // A 304 describes the cached image, not the empty response body.
+        headers.insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from(asset.metadata().encoded_len()),
+        );
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(asset.content_type),
+        HeaderValue::from_static(asset.metadata().media_type()),
     );
-
-    if request.persist {
-        let storage = match state.storage.as_ref() {
-            Some(storage) => storage,
-            None => return bad_request("S3 storage is not configured on this server"),
-        };
-
-        match tokio::time::timeout(
-            Duration::from_millis(STORAGE_TIMEOUT_MS),
-            storage.store_and_sign(&asset, &state.metrics),
-        )
-        .await
-        {
-            Ok(Ok(signed)) => {
-                if request.redirect {
-                    state
-                        .metrics
-                        .storage_redirect_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Redirect::temporary(&signed.signed_url).into_response();
-                }
-            }
-            Ok(Err(error)) => return internal_error(error),
-            Err(_) => return request_timeout("object storage timed out"),
-        }
-    }
-
-    (StatusCode::OK, headers, asset.body).into_response()
+    (StatusCode::OK, headers, asset.into_bytes()).into_response()
 }
 
-async fn serve_avatar_link(state: AppState, request: AvatarRequest) -> Response {
-    state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-    let storage = match state.storage.as_ref() {
-        Some(storage) => storage,
-        None => return bad_request("S3 storage is not configured on this server"),
-    };
-
-    let started = Instant::now();
-    let asset = match generate_avatar_asset(request.clone()).await {
-        Ok(asset) => asset,
-        Err(response) => return *response,
-    };
-    let elapsed = started.elapsed();
-    state.metrics.observe_generation(elapsed);
-    state
-        .observability
-        .record_avatar_render("avatar-link", &request, elapsed);
-    state
-        .metrics
-        .avatar_link_total
-        .fetch_add(1, Ordering::Relaxed);
-
-    match tokio::time::timeout(
-        Duration::from_millis(STORAGE_TIMEOUT_MS),
-        storage.store_and_sign(&asset, &state.metrics),
-    )
-    .await
-    {
-        Ok(Ok(signed)) => (
-            StatusCode::OK,
-            Json(AvatarLinkResponse {
-                object_key: signed.object_key,
-                signed_url: signed.signed_url,
-                expires_in_seconds: storage.presign_ttl.as_secs(),
-                content_type: asset.content_type.to_string(),
-                cache_key: sha256_hex(&asset.cache_key.to_hex()),
-            }),
-        )
-            .into_response(),
-        Ok(Err(error)) => internal_error(error),
-        Err(_) => request_timeout("object storage timed out"),
-    }
-}
-
-async fn generate_avatar_asset(request: AvatarRequest) -> Result<AvatarAsset, Box<Response>> {
+async fn generate_avatar_asset(request: AvatarRequest) -> Result<EncodedAvatar, Box<Response>> {
     let render_permit = RENDER_SLOTS
         .clone()
         .try_acquire_owned()
@@ -2625,20 +2567,10 @@ async fn generate_avatar_asset(request: AvatarRequest) -> Result<AvatarAsset, Bo
     }
 }
 
-fn build_avatar_asset(request: &AvatarRequest) -> Result<AvatarAsset, String> {
-    let identity = request.identity.trim();
+fn build_avatar_asset(request: &AvatarRequest) -> Result<EncodedAvatar, String> {
     let prepared = prepare_avatar_request(request)?;
-    let cache_key = prepared.encoded_asset_key(AvatarOutputFormat::WebP);
-    let body = prepared
-        .encode(AvatarOutputFormat::WebP)
-        .map_err(|_| INVALID_AVATAR_RENDER_MESSAGE.to_string())?;
-
-    Ok(AvatarAsset {
-        body,
-        content_type: "image/webp",
-        cache_key,
-        object_key: object_key_for(request, identity),
-    })
+    encode(&prepared, AvatarOutputFormat::WebP)
+        .map_err(|_| INVALID_AVATAR_RENDER_MESSAGE.to_string())
 }
 
 fn prepare_avatar_request(request: &AvatarRequest) -> Result<PreparedAvatar, String> {
@@ -2648,18 +2580,19 @@ fn prepare_avatar_request(request: &AvatarRequest) -> Result<PreparedAvatar, Str
     validate_namespace_component("style_version", &request.namespace_style)?;
 
     if !(MIN_SIZE..=MAX_SIZE).contains(&request.size) {
-        return Err("size must be between 64 and 1024".to_string());
+        return Err(format!("size must be between {MIN_SIZE} and {MAX_SIZE}"));
     }
 
-    let spec = AvatarSpec::new(request.size, request.size, 0)
-        .map_err(|_| INVALID_AVATAR_RENDER_MESSAGE.to_string())?;
-    let namespace = AvatarNamespace::new(&request.namespace_tenant, &request.namespace_style)
-        .map_err(|_| INVALID_NAMESPACE_MESSAGE.to_string())?;
-    let identity = AvatarIdentity::new_with_namespace(namespace, identity)
-        .map_err(|_| INVALID_AVATAR_RENDER_MESSAGE.to_string())?;
+    let identity = AvatarIdentity::with_namespace(
+        &request.namespace_tenant,
+        &request.namespace_style,
+        identity,
+    )
+    .map_err(|_| INVALID_AVATAR_RENDER_MESSAGE.to_string())?;
+    let style = request.avatar_style()?;
     HashavatarRequest::builder(identity)
-        .spec(spec)
-        .style(request.style_options())
+        .size(request.size, request.size)
+        .style(style)
         .prepare()
         .map_err(|_| INVALID_AVATAR_RENDER_MESSAGE.to_string())
 }
@@ -2685,60 +2618,20 @@ fn cache_headers(etag: &str) -> HeaderMap {
     headers
 }
 
-fn etag_for(cache_key: &SemanticEncodedAssetKey) -> String {
-    format!("\"{}\"", sha256_hex(&cache_key.to_hex()))
+fn etag_for(bytes: &[u8]) -> String {
+    // A strong validator must change if the encoder changes the actual WebP bytes.
+    format!("\"{}\"", hex_string(&Sha256::digest(bytes)))
 }
 
-fn sha256_hex(input: &str) -> String {
-    let digest = Sha256::digest(input.as_bytes());
-    let mut encoded = String::with_capacity(64);
-    for byte in digest {
-        encoded.push_str(&format!("{byte:02x}"));
-    }
-    encoded
-}
-
-fn object_key_for(request: &AvatarRequest, identity: &str) -> String {
-    let accessory = request.effective_accessory();
-    let expression = request.effective_expression();
-    let identity_digest = sha256_hex(identity);
-    let digest = Sha256::digest(
-        format!(
-            "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-            request.namespace_tenant,
-            request.namespace_style,
-            DEFAULT_HASH_ALGORITHM,
-            identity_digest,
-            request.kind,
-            request.background,
-            accessory,
-            request.color,
-            expression,
-            request.shape,
-            request.format,
-            request.size
-        )
-        .as_bytes(),
-    );
-    let mut encoded = String::with_capacity(64);
-    for byte in digest {
-        encoded.push_str(&format!("{byte:02x}"));
-    }
-    format!(
-        "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}.{}",
-        request.namespace_tenant,
-        request.namespace_style,
-        DEFAULT_HASH_ALGORITHM,
-        request.kind.as_str(),
-        request.background.as_str(),
-        accessory.as_str(),
-        request.color.as_str(),
-        expression.as_str(),
-        request.shape.as_str(),
-        request.size,
-        encoded,
-        request.format.as_str()
-    )
+fn matches_if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    // GET and HEAD use weak comparison. Our quoted hex tags never contain commas.
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
 }
 
 fn validate_identity(identity: &str) -> Result<(), String> {
@@ -2771,18 +2664,81 @@ fn validate_hash_algorithm(value: Option<&str>) -> Result<(), String> {
     }
 }
 
+trait AvatarNamedOption: Sized {
+    fn from_avatar_name(value: &str) -> Option<Self>;
+}
+
+macro_rules! impl_avatar_named_option {
+    ($type:ty) => {
+        impl AvatarNamedOption for $type {
+            fn from_avatar_name(value: &str) -> Option<Self> {
+                Self::ALL
+                    .iter()
+                    .copied()
+                    .find(|candidate| candidate.as_str().eq_ignore_ascii_case(value))
+            }
+        }
+    };
+}
+
+impl_avatar_named_option!(AvatarKind);
+impl_avatar_named_option!(AvatarBackground);
+impl_avatar_named_option!(AvatarColor);
+impl_avatar_named_option!(AvatarExpression);
+impl_avatar_named_option!(AvatarShape);
+
 fn parse_avatar_option<T>(
     value: Option<&str>,
     default: T,
     invalid_message: &'static str,
 ) -> Result<T, String>
 where
-    T: FromStr,
+    T: AvatarNamedOption,
 {
     match value.map(str::trim) {
-        Some(raw) if !raw.is_empty() => T::from_str(raw).map_err(|_| invalid_message.to_string()),
+        Some(raw) if !raw.is_empty() => {
+            T::from_avatar_name(raw).ok_or_else(|| invalid_message.to_string())
+        }
         _ => Ok(default),
     }
+}
+
+fn parse_accessory_name(value: &str) -> Option<Option<AvatarAccessory>> {
+    if value.eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+    AvatarAccessory::ALL
+        .iter()
+        .copied()
+        .find(|candidate| candidate.as_str().eq_ignore_ascii_case(value))
+        .map(Some)
+}
+
+fn parse_accessory_option(
+    value: Option<&str>,
+    default: Option<AvatarAccessory>,
+) -> Result<Option<AvatarAccessory>, String> {
+    match value.map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            parse_accessory_name(raw).ok_or_else(|| INVALID_AVATAR_ACCESSORY_MESSAGE.to_string())
+        }
+        _ => Ok(default),
+    }
+}
+
+fn accessory_name(accessory: Option<AvatarAccessory>) -> &'static str {
+    accessory.map_or("none", AvatarAccessory::as_str)
+}
+
+fn accessory_catalog_names() -> Vec<&'static str> {
+    std::iter::once("none")
+        .chain(
+            AvatarAccessory::ALL
+                .iter()
+                .copied()
+                .map(AvatarAccessory::as_str),
+        )
+        .collect()
 }
 
 fn is_valid_namespace_component(value: &str) -> bool {
@@ -2793,61 +2749,6 @@ fn is_valid_namespace_component(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-fn clamp_s3_presign_ttl_seconds(ttl: u64) -> u64 {
-    ttl.clamp(MIN_S3_PRESIGN_TTL_SECONDS, MAX_S3_PRESIGN_TTL_SECONDS)
-}
-
-fn validated_s3_endpoint(raw: &str) -> Result<String, String> {
-    let endpoint = url::Url::parse(raw.trim())
-        .map_err(|_| "must be an absolute HTTP or HTTPS URL".to_string())?;
-    let host = endpoint
-        .host_str()
-        .ok_or_else(|| "must include a host".to_string())?;
-    let host_for_ip = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
-
-    if !endpoint.username().is_empty()
-        || endpoint.password().is_some()
-        || endpoint.query().is_some()
-        || endpoint.fragment().is_some()
-    {
-        return Err("must not include credentials, a query, or a fragment".to_string());
-    }
-
-    let is_loopback = host.eq_ignore_ascii_case("localhost")
-        || host_for_ip
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| normalize_ip(ip).is_loopback());
-    match endpoint.scheme() {
-        "https" => Ok(endpoint.to_string()),
-        "http" if is_loopback => Ok(endpoint.to_string()),
-        "http" => Err("must use HTTPS unless the endpoint is loopback-local".to_string()),
-        _ => Err("must use HTTP or HTTPS".to_string()),
-    }
-}
-
-fn normalize_s3_prefix(prefix: &str) -> Result<String, String> {
-    let prefix = prefix.trim_matches('/');
-    if prefix.is_empty() {
-        return Err("must not be empty".to_string());
-    }
-    if !prefix
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'/')
-    {
-        return Err(
-            "must contain only ASCII letters, digits, hyphens, underscores, or slashes".to_string(),
-        );
-    }
-    if prefix.split('/').any(str::is_empty) {
-        return Err("must not contain empty path segments".to_string());
-    }
-
-    Ok(prefix.to_string())
-}
-
 fn apply_no_store(headers: &mut HeaderMap) {
     headers.insert(
         header::CACHE_CONTROL,
@@ -2855,34 +2756,31 @@ fn apply_no_store(headers: &mut HeaderMap) {
     );
 }
 
-fn bad_request(message: &str) -> Response {
-    let mut response = (StatusCode::BAD_REQUEST, message.to_string()).into_response();
+fn no_store(response: impl IntoResponse) -> Response {
+    let mut response = response.into_response();
     apply_no_store(response.headers_mut());
     response
+}
+
+fn bad_request(message: &str) -> Response {
+    no_store((StatusCode::BAD_REQUEST, message.to_string()))
 }
 
 fn internal_error(error: impl std::fmt::Display) -> Response {
     tracing::error!(error = %error, "avatar generation failed");
-    let mut response = (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_MESSAGE).into_response();
-    apply_no_store(response.headers_mut());
-    response
+    no_store((StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_MESSAGE))
 }
 
 fn request_timeout(message: &str) -> Response {
-    let mut response = (StatusCode::REQUEST_TIMEOUT, message.to_string()).into_response();
-    apply_no_store(response.headers_mut());
-    response
+    no_store((StatusCode::REQUEST_TIMEOUT, message.to_string()))
 }
 
 fn server_busy() -> Response {
-    let mut response = (
+    no_store((
         StatusCode::SERVICE_UNAVAILABLE,
         [(header::RETRY_AFTER, "1")],
         "server busy, retry shortly",
-    )
-        .into_response();
-    apply_no_store(response.headers_mut());
-    response
+    ))
 }
 
 fn draw_rect(image: &mut RgbaImage, x: u32, y: u32, width: u32, height: u32, color: Rgba<u8>) {
@@ -2944,12 +2842,14 @@ fn shared_page_styles() -> &'static str {
       --ink: #1f2933;
       --muted: #52606d;
       --line: rgba(31, 41, 51, 0.08);
-      --accent: #d97a42;
-      --accent-strong: #b85a25;
+      --accent: #a64619;
+      --accent-strong: #963c13;
       --surface: rgba(255,255,255,0.74);
       font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    :focus-visible { outline: 3px solid #006c70; outline-offset: 3px; }
     body {
       margin: 0;
       min-height: 100vh;
@@ -2958,16 +2858,17 @@ fn shared_page_styles() -> &'static str {
         radial-gradient(circle at bottom right, rgba(217, 122, 66, 0.18), transparent 30%),
         linear-gradient(135deg, #fbf6ee, #f2ece4);
       color: var(--ink);
-      padding: 32px 20px;
+      padding: 20px;
     }
     main {
       width: min(1180px, 100%);
       margin: 0 auto;
       background: var(--panel);
       border: 1px solid var(--line);
-      border-radius: 28px;
-      box-shadow: 0 24px 70px rgba(75, 48, 25, 0.14);
-      overflow: hidden;
+      border-radius: 16px;
+      box-shadow: 0 12px 40px rgba(75, 48, 25, 0.09);
+      overflow: clip;
+      overflow-wrap: anywhere;
     }
     .site-nav {
       display: flex;
@@ -2987,8 +2888,16 @@ fn shared_page_styles() -> &'static str {
     .nav-links, .footer-links {
       display: flex;
       flex-wrap: wrap;
-      gap: 12px;
+      gap: 8px 16px;
       align-items: center;
+    }
+    .nav-links a, .footer-links a, .language-switcher summary {
+      display: inline-block;
+      line-height: 1.5;
+    }
+    .footer-links {
+      width: fit-content;
+      max-width: 100%;
     }
     .nav-links a, .footer-links a, .inline-link, .language-switcher summary {
       color: var(--accent-strong);
@@ -3000,6 +2909,7 @@ fn shared_page_styles() -> &'static str {
     }
     .language-switcher {
       position: relative;
+      margin-inline-start: auto;
     }
     .language-switcher summary {
       cursor: pointer;
@@ -3016,7 +2926,7 @@ fn shared_page_styles() -> &'static str {
       position: absolute;
       inset-inline-end: 0;
       bottom: calc(100% + 8px);
-      width: min(320px, calc(100vw - 40px));
+      width: min(320px, calc(100vw - 60px));
       padding: 10px;
       background: white;
       border: 1px solid var(--line);
@@ -3054,7 +2964,7 @@ fn shared_page_styles() -> &'static str {
       border-radius: 10px;
       color: var(--ink);
       text-decoration: none;
-      white-space: nowrap;
+      overflow-wrap: anywhere;
     }
     .language-menu a:hover, .language-menu a[aria-current="true"] {
       background: rgba(217, 122, 66, 0.12);
@@ -3069,6 +2979,7 @@ fn shared_page_styles() -> &'static str {
     .page {
       padding: 36px;
       display: grid;
+      grid-template-columns: minmax(0, 1fr);
       gap: 18px;
     }
     .eyebrow {
@@ -3079,11 +2990,11 @@ fn shared_page_styles() -> &'static str {
       letter-spacing: 0;
     }
     h1 {
-      font-size: clamp(2.2rem, 6vw, 4.4rem);
-      line-height: 0.95;
+      font-size: 2.25rem;
+      line-height: 1.15;
       margin: 8px 0 8px;
       letter-spacing: 0;
-      max-width: 12ch;
+      text-wrap: balance;
     }
     h2 {
       margin: 12px 0 8px;
@@ -3104,25 +3015,29 @@ fn shared_page_styles() -> &'static str {
     }
     .content-grid {
       display: grid;
-      gap: 18px;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 18px 32px;
+      grid-template-columns: repeat(auto-fit, minmax(min(390px, 100%), 1fr));
     }
     .card {
-      padding: 20px;
-      background: white;
-      border: 1px solid var(--line);
-      border-radius: 22px;
+      min-width: 0;
+      grid-template-columns: minmax(0, 1fr);
+      padding-block: 20px 4px;
+      border-block-start: 1px solid var(--line);
       display: grid;
+      align-content: start;
       gap: 10px;
     }
+    .card h2, .card p { margin: 0; }
     pre {
+      white-space: pre-wrap;
       margin: 0;
       padding: 14px;
-      background: white;
+      background: #f3f7f7;
       border: 1px solid var(--line);
-      border-radius: 18px;
+      border-radius: 6px;
       overflow: auto;
       font-size: 0.94rem;
+      line-height: 1.5;
     }
     code {
       font-family: "IBM Plex Mono", monospace;
@@ -3136,6 +3051,7 @@ fn shared_page_styles() -> &'static str {
       padding: 24px 28px 28px;
       border-top: 1px solid var(--line);
       display: grid;
+      grid-template-columns: minmax(0, 1fr);
       gap: 10px;
       background: rgba(255,255,255,0.52);
     }
@@ -3144,17 +3060,18 @@ fn shared_page_styles() -> &'static str {
       font-size: 0.95rem;
     }
     @media (max-width: 860px) {
+      body { padding: 0; }
+      main { border: 0; border-radius: 0; }
       .site-nav {
         align-items: start;
         flex-direction: column;
+        gap: 8px;
+        padding: 14px 18px;
       }
-      .language-menu {
-        inset-inline-start: 0;
-        inset-inline-end: auto;
-      }
-      .page {
-        padding: 24px;
-      }
+      .page, .site-footer { padding: 18px; }
+      .nav-links, .footer-links { gap: 4px 14px; font-size: 0.94rem; }
+      .language-menu { width: min(320px, calc(100vw - 36px)); }
+      h1 { font-size: 1.75rem; }
     }
     "#
 }
@@ -3205,18 +3122,19 @@ fn render_language_switcher(i18n: I18n, path: &str) -> String {
             } else {
                 ""
             };
-            format!(r#"<a href="{href}"{current}>{label}</a>"#)
+            let lang = escape_html_attribute(&locale.html_lang);
+            format!(r#"<a href="{href}" lang="{lang}" dir="auto"{current}>{label}</a>"#)
         })
         .collect::<Vec<_>>()
         .join("");
 
     format!(
         r#"<details class="language-switcher">
-      <summary aria-label="{label}"><span>{active}</span></summary>
+      <summary aria-label="{label}: {active}"><span>{active}</span></summary>
       <div class="language-menu">
         <input class="language-search" type="search" aria-label="{search_label}" placeholder="{search_placeholder}" autocomplete="off" spellcheck="false" />
         <div class="language-list">{links}</div>
-        <div class="language-empty" hidden>{no_results}</div>
+        <div class="language-empty" role="status" hidden>{no_results}</div>
       </div>
     </details>"#,
         label = i18n.t_attr("language.selector_label", "Language"),
@@ -3230,36 +3148,9 @@ fn render_language_switcher(i18n: I18n, path: &str) -> String {
 
 fn render_language_switcher_script(csp_nonce: &CspNonce) -> String {
     format!(
-        r#"<script nonce="{nonce}">
-    for (const switcher of document.querySelectorAll(".language-switcher")) {{
-      const search = switcher.querySelector(".language-search");
-      const links = Array.from(switcher.querySelectorAll(".language-list a"));
-      const empty = switcher.querySelector(".language-empty");
-      if (!search || links.length === 0 || !empty) {{
-        continue;
-      }}
-      search.addEventListener("input", () => {{
-        const query = search.value.trim().toLocaleLowerCase();
-        let visible = 0;
-        for (const link of links) {{
-          const matches = link.textContent.toLocaleLowerCase().includes(query);
-          link.hidden = !matches;
-          if (matches) {{
-            visible += 1;
-          }}
-        }}
-        empty.hidden = visible !== 0;
-      }});
-      switcher.addEventListener("toggle", () => {{
-        if (switcher.open) {{
-          search.value = "";
-          search.dispatchEvent(new Event("input"));
-          window.setTimeout(() => search.focus(), 0);
-        }}
-      }});
-    }}
-  </script>"#,
-        nonce = escape_html_attribute(csp_nonce.as_str()),
+        r#"<script nonce="{}">{}</script>"#,
+        escape_html_attribute(csp_nonce.as_str()),
+        include_str!("language.js"),
     )
 }
 
@@ -3274,10 +3165,6 @@ fn escape_html_attribute(input: &str) -> String {
 
 fn selected_attr(selected: bool) -> &'static str {
     if selected { " selected" } else { "" }
-}
-
-fn disabled_attr(disabled: bool) -> &'static str {
-    if disabled { " disabled" } else { "" }
 }
 
 fn avatar_kind_label(kind: AvatarKind) -> &'static str {
@@ -3334,18 +3221,18 @@ fn background_label(background: AvatarBackground) -> &'static str {
     }
 }
 
-fn accessory_label(accessory: AvatarAccessory) -> &'static str {
+fn accessory_label(accessory: Option<AvatarAccessory>) -> &'static str {
     match accessory {
-        AvatarAccessory::None => "None",
-        AvatarAccessory::Glasses => "Glasses",
-        AvatarAccessory::Hat => "Hat",
-        AvatarAccessory::Headphones => "Headphones",
-        AvatarAccessory::Crown => "Crown",
-        AvatarAccessory::Bowtie => "Bowtie",
-        AvatarAccessory::Eyepatch => "Eyepatch",
-        AvatarAccessory::Scarf => "Scarf",
-        AvatarAccessory::Halo => "Halo",
-        AvatarAccessory::Horns => "Horns",
+        None => "None",
+        Some(AvatarAccessory::Glasses) => "Glasses",
+        Some(AvatarAccessory::Hat) => "Hat",
+        Some(AvatarAccessory::Headphones) => "Headphones",
+        Some(AvatarAccessory::Crown) => "Crown",
+        Some(AvatarAccessory::Bowtie) => "Bowtie",
+        Some(AvatarAccessory::Eyepatch) => "Eyepatch",
+        Some(AvatarAccessory::Scarf) => "Scarf",
+        Some(AvatarAccessory::Halo) => "Halo",
+        Some(AvatarAccessory::Horns) => "Horns",
     }
 }
 
@@ -3392,7 +3279,7 @@ fn kind_options_html(selected: AvatarKind) -> String {
                 r#"<option value="{value}" data-identity="{value}@hashavatar.app" data-supports-layers="{supports_layers}"{selected}>{label}</option>"#,
                 value = kind.as_str(),
                 label = avatar_kind_label(kind),
-                supports_layers = kind.capabilities().supports_accessories(),
+                supports_layers = kind.capabilities().has_face_anchors(),
                 selected = selected_attr(kind == selected),
             )
         })
@@ -3416,14 +3303,13 @@ fn background_options_html(selected: AvatarBackground) -> String {
         .join("\n")
 }
 
-fn accessory_options_html(selected: AvatarAccessory) -> String {
-    AvatarAccessory::ALL
-        .iter()
-        .copied()
+fn accessory_options_html(selected: Option<AvatarAccessory>) -> String {
+    std::iter::once(None)
+        .chain(AvatarAccessory::ALL.iter().copied().map(Some))
         .map(|accessory| {
             format!(
                 r#"<option value="{value}"{selected}>{label}</option>"#,
-                value = accessory.as_str(),
+                value = accessory_name(accessory),
                 label = accessory_label(accessory),
                 selected = selected_attr(accessory == selected),
             )
@@ -3482,7 +3368,7 @@ fn shape_options_html(selected: AvatarShape) -> String {
 
 fn render_nav_html(i18n: I18n) -> String {
     format!(
-        r#"<div class="site-nav">
+        r#"<nav class="site-nav">
       <a class="brand" href="{home_href}">{site_name}</a>
       <div class="nav-links">
         <a href="{help_href}">{help}</a>
@@ -3492,7 +3378,7 @@ fn render_nav_html(i18n: I18n) -> String {
         <a href="{repo}" target="_blank" rel="noreferrer">{repository}</a>
         <a href="{crate_url}" target="_blank" rel="noreferrer">{rust_crate}</a>
       </div>
-    </div>"#,
+    </nav>"#,
         home_href = localized_path(i18n.locale, ""),
         help_href = localized_path(i18n.locale, "help"),
         docs_href = localized_path(i18n.locale, "docs"),
@@ -3510,93 +3396,24 @@ fn render_nav_html(i18n: I18n) -> String {
     )
 }
 
-#[derive(Serialize)]
-struct PresetExample {
-    label: &'static str,
-    id: &'static str,
-    kind: &'static str,
-    background: &'static str,
-    format: &'static str,
-    size: &'static str,
-}
-
-fn preset_examples() -> Vec<PresetExample> {
-    AvatarKind::ALL
-        .iter()
-        .copied()
-        .map(|kind| PresetExample {
-            label: avatar_kind_label(kind),
-            id: match kind {
-                AvatarKind::Icecream => "icecream@hashavatar.app",
-                _ => kind.as_str(),
-            },
-            kind: kind.as_str(),
-            background: match kind {
-                AvatarKind::Dog
-                | AvatarKind::Robot
-                | AvatarKind::Slime
-                | AvatarKind::Wizard
-                | AvatarKind::Paws
-                | AvatarKind::Penguin
-                | AvatarKind::Astronaut
-                | AvatarKind::CoffeeCup => "white",
-                AvatarKind::Panda | AvatarKind::Knight | AvatarKind::Bear => "light",
-                AvatarKind::Ghost | AvatarKind::Skull => "dark",
-                _ => "themed",
-            },
-            format: "webp",
-            size: "256",
-        })
-        .map(|mut preset| {
-            preset.id = match preset.kind {
-                "cat" => "cat@hashavatar.app",
-                "dog" => "dog@hashavatar.app",
-                "robot" => "robot@hashavatar.app",
-                "fox" => "fox@hashavatar.app",
-                "alien" => "alien@hashavatar.app",
-                "monster" => "monster@hashavatar.app",
-                "ghost" => "ghost@hashavatar.app",
-                "slime" => "slime@hashavatar.app",
-                "bird" => "bird@hashavatar.app",
-                "wizard" => "wizard@hashavatar.app",
-                "skull" => "skull@hashavatar.app",
-                "paws" => "paws@hashavatar.app",
-                "planet" => "planet@hashavatar.app",
-                "rocket" => "rocket@hashavatar.app",
-                "mushroom" => "mushroom@hashavatar.app",
-                "cactus" => "cactus@hashavatar.app",
-                "frog" => "frog@hashavatar.app",
-                "panda" => "panda@hashavatar.app",
-                "cupcake" => "cupcake@hashavatar.app",
-                "pizza" => "pizza@hashavatar.app",
-                "icecream" => "icecream@hashavatar.app",
-                "octopus" => "octopus@hashavatar.app",
-                "knight" => "knight@hashavatar.app",
-                "bear" => "bear@hashavatar.app",
-                "penguin" => "penguin@hashavatar.app",
-                "dragon" => "dragon@hashavatar.app",
-                "ninja" => "ninja@hashavatar.app",
-                "astronaut" => "astronaut@hashavatar.app",
-                "diamond" => "diamond@hashavatar.app",
-                "coffee-cup" => "coffee-cup@hashavatar.app",
-                "shield" => "shield@hashavatar.app",
-                _ => DEFAULT_ID,
-            };
-            preset
-        })
-        .collect()
-}
-
-fn preset_examples_json() -> String {
-    static PRESET_EXAMPLES_JSON: LazyLock<String> = LazyLock::new(|| {
-        let json = serde_json::to_string(&preset_examples()).unwrap_or_else(|error| {
-            tracing::error!(%error, "failed to serialize preset examples");
-            "[]".to_string()
-        });
-        escape_json_script_payload(json)
-    });
-
-    PRESET_EXAMPLES_JSON.to_string()
+fn default_avatar_url() -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("id", DEFAULT_ID),
+            ("tenant", DEFAULT_NAMESPACE_TENANT),
+            ("style_version", DEFAULT_NAMESPACE_STYLE),
+            ("algorithm", DEFAULT_HASH_ALGORITHM),
+            ("kind", AvatarKind::Cat.as_str()),
+            ("background", AvatarBackground::Themed.as_str()),
+            ("accessory", accessory_name(DEFAULT_ACCESSORY)),
+            ("color", DEFAULT_COLOR.as_str()),
+            ("expression", DEFAULT_EXPRESSION.as_str()),
+            ("shape", DEFAULT_SHAPE.as_str()),
+            ("format", "webp"),
+            ("size", &DEFAULT_SIZE.to_string()),
+        ])
+        .finish();
+    format!("{AVATAR_ENDPOINT}?{query}")
 }
 
 fn render_meta_tags(
@@ -3867,13 +3684,8 @@ fn render_page_html(params: PageHtmlParams<'_>) -> String {
     )
 }
 
-fn render_index_html(
-    csp_nonce: &CspNonce,
-    storage_links_enabled: bool,
-    telemetry_enabled: bool,
-    i18n: I18n,
-) -> String {
-    let description = i18n.t("hero.description", "Deterministic procedural avatars for opaque user ids, stable usernames, and one-way hashes. Generate 31 avatar families as WebP images.");
+fn render_index_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -> String {
+    let description = i18n.t("hero.description", "Choose a style, then copy the public link or download your WebP image. The same ID and settings give you the same avatar.");
     let nonce = escape_html_attribute(csp_nonce.as_str());
     let telemetry_script = if telemetry_enabled {
         render_telemetry_script(csp_nonce, "/", "home", i18n)
@@ -3889,225 +3701,7 @@ fn render_index_html(
   {meta_tags}
   <style nonce="{nonce}">
     {styles}
-    .hero {{
-      display: grid;
-      grid-template-columns: 1.1fr 0.9fr;
-    }}
-    .copy, .preview {{ padding: 36px; }}
-    .copy {{ border-inline-end: 1px solid var(--line); }}
-    h1 {{
-      font-size: clamp(2.2rem, 6vw, 4.4rem);
-      line-height: 0.95;
-      margin: 12px 0 16px;
-      letter-spacing: 0;
-      max-width: 10ch;
-    }}
-    p {{
-      color: var(--muted);
-      line-height: 1.65;
-      margin: 0 0 16px;
-      max-width: 60ch;
-    }}
-    .eyebrow {{
-      text-transform: uppercase;
-      color: var(--accent);
-      font-weight: 700;
-      font-size: 0.8rem;
-      letter-spacing: 0;
-    }}
-    .generator {{
-      margin-top: 26px;
-      display: grid;
-      gap: 16px;
-    }}
-    .field-grid {{
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 14px;
-    }}
-    .field-grid.full {{
-      grid-template-columns: 1fr;
-    }}
-    label {{
-      display: block;
-      margin-bottom: 8px;
-      font-size: 0.92rem;
-      font-weight: 700;
-      color: var(--ink);
-    }}
-    input, select {{
-      width: 100%;
-      border: 1px solid rgba(82, 96, 109, 0.18);
-      background: rgba(255,255,255,0.95);
-      color: var(--ink);
-      border-radius: 16px;
-      padding: 14px 16px;
-      font: inherit;
-      outline: none;
-      transition: border-color 160ms ease, box-shadow 160ms ease, transform 160ms ease;
-    }}
-    input:focus, select:focus {{
-      border-color: rgba(217, 122, 66, 0.65);
-      box-shadow: 0 0 0 5px rgba(217, 122, 66, 0.12);
-      transform: translateY(-1px);
-    }}
-    .actions {{
-      display: flex;
-      flex-wrap: wrap;
-      gap: 12px;
-    }}
-    button, .button-link {{
-      border: 0;
-      border-radius: 16px;
-      padding: 14px 18px;
-      background: linear-gradient(180deg, #dd8750, #c96831);
-      color: white;
-      font: inherit;
-      font-weight: 700;
-      cursor: pointer;
-      text-decoration: none;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 52px;
-      box-shadow: 0 14px 28px rgba(201, 104, 49, 0.22);
-    }}
-    .button-link.secondary, button.secondary {{
-      background: white;
-      color: var(--ink);
-      border: 1px solid var(--line);
-      box-shadow: none;
-    }}
-    .url-panel {{
-      padding: 16px;
-      background: white;
-      border: 1px solid var(--line);
-      border-radius: 18px;
-      display: grid;
-      gap: 8px;
-    }}
-    .url-label {{
-      font-size: 0.84rem;
-      text-transform: uppercase;
-      letter-spacing: 0;
-      color: var(--accent-strong);
-      font-weight: 700;
-    }}
-    .url-text {{
-      overflow-wrap: anywhere;
-      font-family: "IBM Plex Mono", monospace;
-      font-size: 0.94rem;
-      color: var(--ink);
-    }}
-    .preview {{
-      display: grid;
-      align-content: start;
-      gap: 18px;
-      background:
-        radial-gradient(circle at center, rgba(255,255,255,0.74), rgba(255,255,255,0) 62%),
-        linear-gradient(180deg, rgba(255,255,255,0.5), rgba(255,255,255,0.15));
-    }}
-    .panel {{
-      width: min(320px, 100%);
-      aspect-ratio: 1;
-      border-radius: 28px;
-      background: linear-gradient(180deg, rgba(255,255,255,0.95), rgba(255,255,255,0.74));
-      box-shadow: inset 0 1px 0 rgba(255,255,255,0.8), 0 18px 40px rgba(82,96,109,0.12);
-      display: grid;
-      place-items: center;
-      padding: 12px;
-    }}
-    img {{
-      width: 100%;
-      height: auto;
-      display: block;
-    }}
-    .preview-meta {{
-      width: 100%;
-      padding: 16px;
-      border-radius: 18px;
-      border: 1px solid var(--line);
-      background: var(--surface);
-      color: var(--muted);
-      display: grid;
-      gap: 6px;
-    }}
-    .examples {{
-      display: grid;
-      gap: 14px;
-      margin-top: 24px;
-      width: 100%;
-    }}
-    .example-grid {{
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 14px;
-    }}
-    .example-header {{
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }}
-    .example-page {{
-      color: var(--muted);
-      font-size: 0.9rem;
-      font-weight: 700;
-    }}
-    .example-card {{
-      border: 1px solid var(--line);
-      border-radius: 20px;
-      background: rgba(255,255,255,0.74);
-      padding: 14px;
-      display: grid;
-      gap: 10px;
-      cursor: pointer;
-      transition: transform 160ms ease, box-shadow 160ms ease;
-    }}
-    .example-card:hover {{
-      transform: translateY(-2px);
-      box-shadow: 0 16px 30px rgba(82,96,109,0.1);
-    }}
-    .example-card img {{
-      border-radius: 16px;
-      border: 1px solid var(--line);
-      background: white;
-    }}
-    .example-title {{
-      font-weight: 700;
-      color: var(--ink);
-    }}
-    .example-controls {{
-      display: flex;
-      justify-content: center;
-      gap: 10px;
-      margin-top: 4px;
-    }}
-    .example-controls button {{
-      min-height: 38px;
-      padding: 8px 12px;
-      border-radius: 999px;
-      line-height: 1;
-    }}
-    pre {{
-      margin: 0;
-      padding: 14px;
-      background: white;
-      border: 1px solid var(--line);
-      border-radius: 18px;
-      overflow: auto;
-      font-size: 0.94rem;
-    }}
-    code {{ font-family: "IBM Plex Mono", monospace; }}
-    @media (max-width: 860px) {{
-      .hero {{ grid-template-columns: 1fr; }}
-      .copy {{ border-inline-end: 0; border-bottom: 1px solid var(--line); }}
-      .field-grid {{ grid-template-columns: 1fr; }}
-      .example-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
-    }}
-    @media (max-width: 560px) {{
-      .example-grid {{ grid-template-columns: 1fr; }}
-    }}
+    {demo_styles}
   </style>
 </head>
 <body>
@@ -4115,27 +3709,30 @@ fn render_index_html(
     {nav}
     <section class="hero">
       <div class="copy">
-        <div class="eyebrow">{hero_eyebrow}</div>
-        <h1>{hero_title}</h1>
-        <p>{hero_description}</p>
-        <p>{hero_privacy_tip}</p>
-
-        <div class="generator">
+        <div class="intro">
+          <h1>{hero_title}</h1>
+          <p>{hero_description}</p>
+        </div>
+        <div class="generator" data-copied="{copied}" data-copy-failed="{copy_failed}" data-namespace-limit="{MAX_NAMESPACE_COMPONENT_BYTES}">
           <div class="field-grid full">
             <div>
               <label for="identity">{identity_label}</label>
-              <input id="identity" type="text" value="{id}" placeholder="cat@hashavatar.app" spellcheck="false" autocomplete="off" />
+              <input id="identity" type="text" value="{id}" placeholder="{id}" data-max-bytes="{MAX_ID_BYTES}" aria-describedby="identity-error privacy-tip" dir="auto" spellcheck="false" autocapitalize="off" autocomplete="off" />
+              <small id="identity-error" class="field-error" role="alert" hidden>UTF-8: &le; {MAX_ID_BYTES} B</small>
+              <p id="privacy-tip">{hero_privacy_tip}</p>
             </div>
           </div>
 
           <div class="field-grid">
             <div>
               <label for="tenant">{tenant_label}</label>
-              <input id="tenant" type="text" value="{tenant}" placeholder="public" spellcheck="false" autocomplete="off" />
+              <input id="tenant" type="text" value="{tenant}" placeholder="{tenant}" aria-describedby="tenant-error" dir="ltr" spellcheck="false" autocapitalize="off" autocomplete="off" />
+              <small id="tenant-error" class="field-error" role="alert" dir="ltr" hidden>1&ndash;{MAX_NAMESPACE_COMPONENT_BYTES}: A&ndash;Z a&ndash;z 0&ndash;9 _ -</small>
             </div>
             <div>
               <label for="style-version">{style_version_label}</label>
-              <input id="style-version" type="text" value="{style_version}" placeholder="v2" spellcheck="false" autocomplete="off" />
+              <input id="style-version" type="text" value="{style_version}" placeholder="{style_version}" aria-describedby="style-version-error" dir="ltr" spellcheck="false" autocapitalize="off" autocomplete="off" />
+              <small id="style-version-error" class="field-error" role="alert" dir="ltr" hidden>1&ndash;{MAX_NAMESPACE_COMPONENT_BYTES}: A&ndash;Z a&ndash;z 0&ndash;9 _ -</small>
             </div>
           </div>
 
@@ -4189,29 +3786,25 @@ fn render_index_html(
               <label for="size">{size_label}</label>
               <select id="size">
                 <option value="128">128</option>
-                <option value="256" selected>256</option>
+                <option value="{DEFAULT_SIZE}" selected>{DEFAULT_SIZE}</option>
                 <option value="320">320</option>
                 <option value="512">512</option>
-                <option value="1024">1024</option>
+                <option value="{MAX_SIZE}">{MAX_SIZE}</option>
               </select>
             </div>
           </div>
 
           <div class="actions">
             <button id="copy-button" type="button">{copy_url_label}</button>
-            <button id="copy-signed-button" type="button" class="secondary"{signed_disabled}>{copy_signed_label}</button>
-            <a id="download-button" class="button-link" href="/v1/avatar?id={id}&algorithm=sha512&kind=cat&background=themed&format=webp&size=256" download="hashavatar.webp">{download_label}</a>
-            <a id="open-button" class="button-link secondary" href="/v1/avatar?id={id}&algorithm=sha512&kind=cat&background=themed&format=webp&size=256" target="_blank" rel="noreferrer">{open_raw_label}</a>
+            <a id="download-button" class="button-link" href="{default_url}" download="hashavatar.webp">{download_label}</a>
+            <a id="open-button" class="button-link secondary" href="{default_url}" target="_blank" rel="noreferrer">{open_raw_label}</a>
           </div>
-
+          <div id="copy-status" role="status"></div>
+        </div>
+        <div class="outputs">
           <div class="url-panel">
             <div class="url-label">{direct_url_label}</div>
             <div id="avatar-url" class="url-text"></div>
-          </div>
-
-          <div class="url-panel">
-            <div class="url-label">{signed_storage_label}</div>
-            <div id="signed-url" class="url-text">{signed_unavailable}</div>
           </div>
 
           <div class="url-panel">
@@ -4223,26 +3816,25 @@ fn render_index_html(
 
       <div class="preview">
         <div class="panel">
-          <img id="avatar-preview" src="/v1/avatar?id={id}&algorithm=sha512&kind=cat&background=themed&format=webp&size=256" alt="Generated avatar preview" />
-        </div>
-        <div class="preview-meta">
-          <div><strong>{api_label}:</strong> <span id="api-mode">/v1/avatar</span></div>
-          <div><strong>{storage_label}:</strong> {storage_text} <code>/v1/avatar/link</code></div>
-          <div><strong>{cache_label}:</strong> {cache_text}</div>
-          <div><strong>{tip_label}:</strong> {tip_text}</div>
+          <img id="avatar-preview" src="{default_url}" width="256" height="256" alt="Cat" fetchpriority="high" />
+          <button type="button" class="secondary" id="retry-preview" hidden>&#x21bb; {retry_label}</button>
         </div>
 
         <div class="examples">
           <div class="example-header">
             <div class="url-label">{preset_examples_label}</div>
-            <div id="example-page" class="example-page"></div>
+            <div class="example-controls">
+              <button id="preset-prev" type="button" class="secondary" aria-label="Previous preset page">&larr;</button>
+              <span id="example-page" class="example-page" dir="ltr" aria-live="polite"></span>
+              <button id="preset-next" type="button" class="secondary" aria-label="Next preset page">&rarr;</button>
+            </div>
           </div>
-          <div class="example-grid" id="example-grid">
-          </div>
-          <div class="example-controls">
-            <button id="preset-prev" type="button" class="secondary" aria-label="Previous preset page">&larr;</button>
-            <button id="preset-next" type="button" class="secondary" aria-label="Next preset page">&rarr;</button>
-          </div>
+          <div class="example-grid" id="example-grid" data-page-size="{preset_page_size}" data-suffix="{preset_suffix}"></div>
+        </div>
+        <div class="preview-meta">
+          <div><strong>{api_label}:</strong> <span id="api-mode" dir="ltr">{AVATAR_ENDPOINT}</span></div>
+          <div><strong>{cache_label}:</strong> {cache_text}</div>
+          <div><strong>{tip_label}:</strong> {tip_text}</div>
         </div>
       </div>
     </section>
@@ -4250,323 +3842,7 @@ fn render_index_html(
   </main>
   {language_switcher_script}
   {telemetry_script}
-  <script nonce="{nonce}">
-    const identityEl = document.getElementById("identity");
-    const tenantEl = document.getElementById("tenant");
-    const styleVersionEl = document.getElementById("style-version");
-    const kindEl = document.getElementById("kind");
-    const backgroundEl = document.getElementById("background");
-    const accessoryEl = document.getElementById("accessory");
-    const colorEl = document.getElementById("color");
-    const expressionEl = document.getElementById("expression");
-    const shapeEl = document.getElementById("shape");
-    const sizeEl = document.getElementById("size");
-    const previewEl = document.getElementById("avatar-preview");
-    const urlEl = document.getElementById("avatar-url");
-    const signedUrlEl = document.getElementById("signed-url");
-    const copyButton = document.getElementById("copy-button");
-    const copySignedButton = document.getElementById("copy-signed-button");
-    const downloadButton = document.getElementById("download-button");
-    const openButton = document.getElementById("open-button");
-    const exampleGrid = document.getElementById("example-grid");
-    const examplePage = document.getElementById("example-page");
-    const presetPrev = document.getElementById("preset-prev");
-    const presetNext = document.getElementById("preset-next");
-    const presetExamples = {preset_examples};
-    const presetPageSize = {preset_page_size};
-    const storageLinksEnabled = {storage_links_enabled};
-    const presetIdentities = new Map(
-      Array.from(kindEl.options).map((option) => [option.value, option.dataset.identity])
-    );
-    const styleLayerSupport = new Map(
-      Array.from(kindEl.options).map((option) => [option.value, option.dataset.supportsLayers === "true"])
-    );
-    let presetPage = 0;
-    let refreshTimer = 0;
-    let presetRenderTimer = 0;
-
-    function currentIdentity() {{
-      return identityEl.value.trim() || "{id}";
-    }}
-
-    function selectedPresetIdentity() {{
-      return presetIdentities.get(kindEl.value) || "{id}";
-    }}
-
-    function supportsStyleLayers(kind) {{
-      return styleLayerSupport.get(kind) !== false;
-    }}
-
-    function styleParamsForKind(kind) {{
-      if (!supportsStyleLayers(kind)) {{
-        return {{
-          accessory: "none",
-          color: colorEl.value,
-          expression: "default",
-          shape: shapeEl.value,
-        }};
-      }}
-      return {{
-        accessory: accessoryEl.value,
-        color: colorEl.value,
-        expression: expressionEl.value,
-        shape: shapeEl.value,
-      }};
-    }}
-
-    function syncStyleLayerAvailability() {{
-      const supportsLayers = supportsStyleLayers(kindEl.value);
-      accessoryEl.disabled = !supportsLayers;
-      expressionEl.disabled = !supportsLayers;
-      if (!supportsLayers) {{
-        accessoryEl.value = "none";
-        expressionEl.value = "default";
-      }}
-    }}
-
-    function isPresetIdentity(value) {{
-      for (const identity of presetIdentities.values()) {{
-        if (value === identity) {{
-          return true;
-        }}
-      }}
-      return false;
-    }}
-
-    function currentUrl() {{
-      const styleParams = styleParamsForKind(kindEl.value);
-      const query = new URLSearchParams({{
-        id: currentIdentity(),
-        tenant: tenantEl.value.trim() || "{tenant}",
-        style_version: styleVersionEl.value.trim() || "{style_version}",
-        algorithm: "sha512",
-        kind: kindEl.value,
-        background: backgroundEl.value,
-        accessory: styleParams.accessory,
-        color: styleParams.color,
-        expression: styleParams.expression,
-        shape: styleParams.shape,
-        format: "webp",
-        size: sizeEl.value,
-      }});
-      return `/v1/avatar?${{query.toString()}}`;
-    }}
-
-    function currentSignedUrlEndpoint() {{
-      const styleParams = styleParamsForKind(kindEl.value);
-      const query = new URLSearchParams({{
-        id: currentIdentity(),
-        tenant: tenantEl.value.trim() || "{tenant}",
-        style_version: styleVersionEl.value.trim() || "{style_version}",
-        algorithm: "sha512",
-        kind: kindEl.value,
-        background: backgroundEl.value,
-        accessory: styleParams.accessory,
-        color: styleParams.color,
-        expression: styleParams.expression,
-        shape: styleParams.shape,
-        format: "webp",
-        size: sizeEl.value,
-      }});
-      return `/v1/avatar/link?${{query.toString()}}`;
-    }}
-
-    async function updateSignedUrl() {{
-      if (!storageLinksEnabled) {{
-        signedUrlEl.textContent = {signed_unavailable_json};
-        copySignedButton.disabled = true;
-        return;
-      }}
-
-      try {{
-        const response = await fetch(currentSignedUrlEndpoint(), {{ headers: {{ "accept": "application/json" }} }});
-        if (!response.ok) {{
-          signedUrlEl.textContent = {signed_unavailable_json};
-          return;
-        }}
-        const payload = await response.json();
-        signedUrlEl.textContent = payload.signed_url;
-        copySignedButton.disabled = false;
-      }} catch (_) {{
-        signedUrlEl.textContent = {signed_unavailable_json};
-        copySignedButton.disabled = true;
-      }}
-    }}
-
-    function refresh() {{
-      syncStyleLayerAvailability();
-      const url = currentUrl();
-      const styleParams = styleParamsForKind(kindEl.value);
-      const previewQuery = new URLSearchParams({{
-        id: currentIdentity(),
-        tenant: tenantEl.value.trim() || "{tenant}",
-        style_version: styleVersionEl.value.trim() || "{style_version}",
-        algorithm: "sha512",
-        kind: kindEl.value,
-        background: backgroundEl.value,
-        accessory: styleParams.accessory,
-        color: styleParams.color,
-        expression: styleParams.expression,
-        shape: styleParams.shape,
-        format: "webp",
-        size: sizeEl.value,
-        ts: String(Date.now()),
-      }});
-
-      previewEl.src = `/v1/avatar?${{previewQuery.toString()}}`;
-      urlEl.textContent = `${{window.location.origin}}${{url}}`;
-      downloadButton.href = url;
-      downloadButton.setAttribute("download", `hashavatar-${{kindEl.value}}.webp`);
-      openButton.href = url;
-      updateSignedUrl();
-      window.hashavatarTelemetry?.avatar({{
-        kind: kindEl.value,
-        background: backgroundEl.value,
-        accessory: styleParams.accessory,
-        color: styleParams.color,
-        expression: styleParams.expression,
-        shape: styleParams.shape,
-        size: Number(sizeEl.value) || 0,
-      }});
-    }}
-
-    function scheduleRefresh() {{
-      window.clearTimeout(refreshTimer);
-      refreshTimer = window.setTimeout(refresh, 180);
-    }}
-
-    function scheduleFullRefresh() {{
-      window.clearTimeout(refreshTimer);
-      window.clearTimeout(presetRenderTimer);
-      refreshTimer = window.setTimeout(refresh, 180);
-      presetRenderTimer = window.setTimeout(renderPresetPage, 180);
-    }}
-
-    function refreshNowWithPresets() {{
-      window.clearTimeout(refreshTimer);
-      window.clearTimeout(presetRenderTimer);
-      renderPresetPage();
-      refresh();
-    }}
-
-    function setFromPreset(preset) {{
-      identityEl.value = preset.id;
-      tenantEl.value = "{tenant}";
-      styleVersionEl.value = "{style_version}";
-      kindEl.value = preset.kind;
-      backgroundEl.value = backgroundEl.value || preset.background;
-      sizeEl.value = preset.size;
-      refreshNowWithPresets();
-    }}
-
-    function renderPresetPage() {{
-      const pageCount = Math.ceil(presetExamples.length / presetPageSize);
-      presetPage = (presetPage + pageCount) % pageCount;
-      const start = presetPage * presetPageSize;
-      const pageItems = presetExamples.slice(start, start + presetPageSize);
-      const exampleBackground = backgroundEl.value || "themed";
-      exampleGrid.replaceChildren();
-      for (const preset of pageItems) {{
-        const styleParams = styleParamsForKind(preset.kind);
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "example-card";
-        button.addEventListener("click", () => {{
-          window.hashavatarTelemetry?.click("action", "preset-card");
-          setFromPreset(preset);
-        }});
-
-        const query = new URLSearchParams({{
-          id: preset.id,
-          tenant: tenantEl.value.trim() || "{tenant}",
-          style_version: styleVersionEl.value.trim() || "{style_version}",
-          algorithm: "sha512",
-          kind: preset.kind,
-          background: exampleBackground,
-          accessory: styleParams.accessory,
-          color: styleParams.color,
-          expression: styleParams.expression,
-          shape: styleParams.shape,
-          format: "webp",
-          size: "160",
-        }});
-        const image = document.createElement("img");
-        image.src = `/v1/avatar?${{query.toString()}}`;
-        image.alt = `${{preset.label}} {preset_suffix_js}`;
-
-        const title = document.createElement("div");
-        title.className = "example-title";
-        title.textContent = `${{preset.label}} {preset_suffix_js}`;
-
-        button.append(image, title);
-        exampleGrid.append(button);
-      }}
-      examplePage.textContent = `${{presetPage + 1}} / ${{pageCount}}`;
-      presetPrev.disabled = pageCount <= 1;
-      presetNext.disabled = pageCount <= 1;
-    }}
-
-    async function copyText(text, button, idleText, successText) {{
-      try {{
-        await navigator.clipboard.writeText(text);
-        button.textContent = successText;
-      }} catch (_) {{
-        button.textContent = {copy_failed_json};
-      }}
-      window.setTimeout(() => button.textContent = idleText, 1200);
-    }}
-
-    copyButton.addEventListener("click", () => {{
-      window.hashavatarTelemetry?.click("action", "copy-url");
-      copyText(`${{window.location.origin}}${{currentUrl()}}`, copyButton, {copy_url_json}, {copied_json});
-    }});
-    copySignedButton.addEventListener("click", () => {{
-      window.hashavatarTelemetry?.click("action", "copy-signed-link");
-      copyText(signedUrlEl.textContent, copySignedButton, {copy_signed_json}, {copied_json});
-    }});
-    downloadButton.addEventListener("click", () => {{
-      window.hashavatarTelemetry?.click("action", "download");
-    }});
-    openButton.addEventListener("click", () => {{
-      window.hashavatarTelemetry?.click("action", "open-raw");
-    }});
-
-    [identityEl, tenantEl, styleVersionEl].forEach((el) => {{
-      el.addEventListener("input", scheduleFullRefresh);
-      el.addEventListener("change", refreshNowWithPresets);
-    }});
-
-    sizeEl.addEventListener("input", scheduleRefresh);
-    sizeEl.addEventListener("change", refresh);
-
-    [backgroundEl, accessoryEl, colorEl, expressionEl, shapeEl].forEach((el) => {{
-      el.addEventListener("input", scheduleRefresh);
-      el.addEventListener("change", refreshNowWithPresets);
-    }});
-
-    kindEl.addEventListener("change", () => {{
-      const current = identityEl.value.trim();
-      if (current === "" || isPresetIdentity(current)) {{
-        identityEl.value = selectedPresetIdentity();
-      }}
-      refreshNowWithPresets();
-    }});
-
-    presetPrev.addEventListener("click", () => {{
-      window.hashavatarTelemetry?.click("action", "preset-prev");
-      presetPage -= 1;
-      renderPresetPage();
-    }});
-
-    presetNext.addEventListener("click", () => {{
-      window.hashavatarTelemetry?.click("action", "preset-next");
-      presetPage += 1;
-      renderPresetPage();
-    }});
-
-    renderPresetPage();
-    refresh();
-  </script>
+  <script nonce="{nonce}">{demo_script}</script>
 </body>
 </html>"#,
         id = DEFAULT_ID,
@@ -4578,10 +3854,10 @@ fn render_index_html(
         color_options = color_options_html(DEFAULT_COLOR),
         expression_options = expression_options_html(DEFAULT_EXPRESSION),
         shape_options = shape_options_html(DEFAULT_SHAPE),
-        preset_examples = preset_examples_json(),
+        default_url = escape_html_attribute(&default_avatar_url()),
+        demo_styles = include_str!("demo.css"),
+        demo_script = include_str!("demo.js"),
         preset_page_size = PRESET_PAGE_SIZE,
-        storage_links_enabled = storage_links_enabled,
-        signed_disabled = disabled_attr(!storage_links_enabled),
         meta_tags = render_meta_tags(
             &i18n.t("hero.title", "Hashavatar Demo Website"),
             &description,
@@ -4593,10 +3869,9 @@ fn render_index_html(
         html_lang = escape_html_attribute(i18n.html_lang()),
         dir = escape_html_attribute(i18n.dir()),
         nav = render_nav_html(i18n),
-        hero_eyebrow = i18n.t_attr("hero.eyebrow", "hashavatar.app"),
         hero_title = i18n.t_attr("hero.title", "Generate A Public Avatar In Seconds"),
         hero_description = i18n.t_attr("hero.description", &description),
-        hero_privacy_tip = i18n.t_attr("hero.privacy_tip", "Privacy-conscious integration tip: email-shaped identifiers are accepted for convenience, but a stable internal id or one-way hash is better when you want less personal data in URL logs."),
+        hero_privacy_tip = i18n.t_attr("hero.privacy_tip", "Your ID is visible in the URL. Use a public identifier or a one-way hash instead of an email address."),
         identity_label = i18n.t_attr("form.identity", "Identity"),
         tenant_label = i18n.t_attr("form.namespace_tenant", "Namespace Tenant"),
         style_version_label = i18n.t_attr("form.style_version", "Style Version"),
@@ -4608,38 +3883,40 @@ fn render_index_html(
         shape_label = i18n.t_attr("form.shape", "Shape"),
         size_label = i18n.t_attr("form.size", "Size"),
         copy_url_label = i18n.t_attr("form.copy_url", "Copy URL"),
-        copy_signed_label = i18n.t_attr("form.copy_signed_link", "Copy Signed Link"),
         download_label = i18n.t_attr("form.download", "Download"),
         open_raw_label = i18n.t_attr("form.open_raw", "Open Raw"),
         direct_url_label = i18n.t_attr("form.direct_url", "Direct URL"),
-        signed_storage_label = i18n.t_attr("form.signed_storage_link", "Signed Storage Link"),
-        signed_unavailable = i18n.t_attr("form.signed_unavailable", "Enable S3 configuration on the server to use signed links."),
         machine_api_label = i18n.t_attr("form.machine_readable_api", "Machine-Readable API"),
         api_label = i18n.t_attr("preview.api", "API"),
-        storage_label = i18n.t_attr("preview.storage", "Storage"),
-        storage_text = i18n.t_attr("preview.storage_text", "optional S3 persistence with presigned links via"),
         cache_label = i18n.t_attr("preview.cache", "Cache"),
         cache_text = i18n.t_attr("preview.cache_text", "Cloudflare-friendly long cache headers"),
         tip_label = i18n.t_attr("preview.tip", "Tip"),
         tip_text = i18n.t_attr("preview.tip_text", "Every URL is deterministic, so you can embed it directly in your app."),
         preset_examples_label = i18n.t_attr("preview.presets", "Preset Examples"),
-        signed_unavailable_json = json_script_string(
-            &i18n.t("form.signed_unavailable_runtime", "Signed storage links are unavailable until S3 is configured on the server."),
-            "Signed storage links are unavailable until S3 is configured on the server.",
-        ),
-        preset_suffix_js = i18n.t_attr("preview.preset_suffix", "preset"),
-        copy_failed_json = json_script_string(&i18n.t("form.copy_failed", "Copy failed"), "Copy failed"),
-        copy_url_json = json_script_string(&i18n.t("form.copy_url", "Copy URL"), "Copy URL"),
-        copy_signed_json = json_script_string(
-            &i18n.t("form.copy_signed_link", "Copy Signed Link"),
-            "Copy Signed Link",
-        ),
-        copied_json = json_script_string(&i18n.t("form.copied", "Copied"), "Copied"),
+        preset_suffix = i18n.t_attr("preview.preset_suffix", "preset"),
+        retry_label = i18n.t_attr("preview.retry", "Retry"),
+        copy_failed = i18n.t_attr("form.copy_failed", "Copy failed"),
+        copied = i18n.t_attr("form.copied", "Copied"),
         nonce = nonce,
         footer = render_footer_html(i18n, ""),
         language_switcher_script = render_language_switcher_script(csp_nonce),
         telemetry_script = telemetry_script,
     )
+}
+
+fn help_choices_html() -> String {
+    avatar_choices()
+        .into_iter()
+        .map(|choice| {
+            let options = choice
+                .values
+                .into_iter()
+                .map(|value| format!("<code>{}</code>", escape_html_attribute(value)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("<li><code>{}</code>: {options}</li>", choice.name)
+        })
+        .collect()
 }
 
 fn render_help_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -> String {
@@ -4661,59 +3938,44 @@ fn render_help_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -
   <section class="card">
     <h2>{basic_url}</h2>
     <p>{basic_url_text}</p>
-    <pre><code>https://{site}/v1/avatar?id=robot@hashavatar.app&amp;algorithm=sha512&amp;kind=robot&amp;background=white&amp;accessory=glasses&amp;color=gold&amp;expression=happy&amp;shape=circle&amp;format=webp&amp;size=256</code></pre>
+    <pre><code>https://{site}{AVATAR_ENDPOINT}?id=demo-42&amp;kind=robot&amp;tenant={DEFAULT_NAMESPACE_TENANT}&amp;style_version={DEFAULT_NAMESPACE_STYLE}</code></pre>
   </section>
   <section class="card">
     <h2>{path_style}</h2>
     <p>{path_style_text}</p>
-    <pre><code>https://{site}/avatar/fox/fox@hashavatar.app/webp</code></pre>
+    <pre><code>https://{site}/avatar/fox/fox%40hashavatar.app/webp</code></pre>
+    <p dir="ltr"><code>tenant={DEFAULT_NAMESPACE_TENANT}</code> · <code>style_version={DEFAULT_NAMESPACE_STYLE}</code> · {DEFAULT_SIZE} px</p>
   </section>
   <section class="card">
     <h2>{html_example}</h2>
     <pre><code>&lt;img
-  src="https://{site}/v1/avatar?id=monster@hashavatar.app&amp;algorithm=sha512&amp;kind=monster&amp;background=themed&amp;accessory=horns&amp;color=crimson&amp;expression=grumpy&amp;shape=hexagon&amp;format=webp&amp;size=256"
+  src="{embed_url}"
   alt="Generated monster avatar"
 /&gt;</code></pre>
   </section>
   <section class="card">
     <h2>{javascript_example}</h2>
-    <pre><code>const avatarUrl = new URL("https://{site}/v1/avatar");
+    <pre><code>const avatarUrl = new URL("https://{site}{AVATAR_ENDPOINT}");
 avatarUrl.search = new URLSearchParams({{
-  id: user.email,
-  algorithm: "sha512",
+  id: "demo-42",
+  tenant: "{DEFAULT_NAMESPACE_TENANT}",
+  style_version: "{DEFAULT_NAMESPACE_STYLE}",
   kind: "robot",
-  background: "white",
-  accessory: "glasses",
-  color: "gold",
-  expression: "happy",
-  shape: "circle",
-  format: "webp",
-  size: "256",
+  size: "{DEFAULT_SIZE}",
 }}).toString();</code></pre>
   </section>
 </div>
 <section class="card">
   <h2>{supported_parameters}</h2>
-  <ul>
-    <li><code>id</code>: any stable identifier such as an email, username, internal user id, or one-way hash</li>
-    <li><code>tenant</code>: optional namespace partition for multi-tenant apps</li>
-    <li><code>style_version</code>: optional style namespace such as <code>v2</code></li>
-    <li><code>algorithm</code>: identity hash mode; only <code>sha512</code> is supported</li>
-    <li><code>kind</code>: any public hashavatar family, including <code>cat</code>, <code>dog</code>, <code>robot</code>, <code>planet</code>, <code>rocket</code>, <code>frog</code>, <code>panda</code>, <code>cupcake</code>, <code>pizza</code>, <code>octopus</code>, <code>knight</code>, <code>bear</code>, <code>penguin</code>, <code>dragon</code>, <code>ninja</code>, <code>astronaut</code>, <code>diamond</code>, <code>coffee-cup</code>, and <code>shield</code></li>
-    <li><code>background</code>: <code>themed</code>, <code>white</code>, <code>black</code>, <code>dark</code>, <code>light</code>, <code>transparent</code>, <code>polka-dot</code>, <code>striped</code>, <code>checkerboard</code>, <code>grid</code>, <code>sunrise</code>, <code>ocean</code>, or <code>starry</code></li>
-    <li><code>accessory</code>: <code>none</code>, <code>glasses</code>, <code>hat</code>, <code>headphones</code>, <code>crown</code>, <code>bowtie</code>, <code>eyepatch</code>, <code>scarf</code>, <code>halo</code>, or <code>horns</code></li>
-    <li><code>color</code>: <code>default</code>, <code>neon-mint</code>, <code>pastel-pink</code>, <code>crimson</code>, <code>gold</code>, or <code>deep-sea-blue</code></li>
-    <li><code>expression</code>: <code>default</code>, <code>happy</code>, <code>grumpy</code>, <code>surprised</code>, <code>sleepy</code>, <code>winking</code>, <code>cool</code>, or <code>crying</code></li>
-    <li><code>shape</code>: <code>square</code>, <code>circle</code>, <code>squircle</code>, <code>hexagon</code>, or <code>octagon</code></li>
-    <li><code>format</code>: output format; only <code>webp</code> is supported</li>
-    <li><code>size</code>: from <code>64</code> up to <code>1024</code></li>
+  <p>{privacy_tip}</p>
+  <p>{namespace_text}</p>
+  <ul dir="ltr">
+    <li><code>id</code>: 1&ndash;{MAX_ID_BYTES} B (UTF-8)</li>
+    <li><code>tenant</code>, <code>style_version</code>: 1&ndash;{MAX_NAMESPACE_COMPONENT_BYTES} (<code>A-Z a-z 0-9 _ -</code>)</li>
+    {choices}
+    <li><code>size</code>: {MIN_SIZE}&ndash;{MAX_SIZE} px</li>
   </ul>
   <p>{style_layer_note}</p>
-</section>
-<section class="card">
-  <h2>{signed_storage_links}</h2>
-  <p>{signed_storage_links_text}</p>
-  <pre><code>GET https://{site}/v1/avatar/link?id=robot@hashavatar.app&amp;algorithm=sha512&amp;kind=robot&amp;background=white&amp;accessory=glasses&amp;color=gold&amp;expression=happy&amp;shape=circle&amp;format=webp&amp;size=256</code></pre>
 </section>
 <section class="card">
   <h2>{open_source}</h2>
@@ -4727,12 +3989,16 @@ avatarUrl.search = new URLSearchParams({{
             basic_url_text = i18n.t_attr("pages.help.basic_url_text", "Use the query endpoint when you want a simple public image URL."),
             path_style = i18n.t_attr("pages.help.path_style", "Path Style URL"),
             path_style_text = i18n.t_attr("pages.help.path_style_text", "Use the path form if you prefer cleaner embed URLs."),
+            embed_url = escape_html_attribute(&format!(
+                "{SITE_URL}{AVATAR_ENDPOINT}?id=demo-42&amp;kind=monster&amp;style_version={DEFAULT_NAMESPACE_STYLE}&amp;shape=hexagon&amp;size={DEFAULT_SIZE}"
+            )),
             html_example = i18n.t_attr("pages.help.html_example", "HTML Example"),
             javascript_example = i18n.t_attr("pages.help.javascript_example", "JavaScript Example"),
+            choices = help_choices_html(),
+            privacy_tip = i18n.t_attr("hero.privacy_tip", "Your ID is visible in the URL. Use a public identifier or a one-way hash instead of an email address."),
+            namespace_text = i18n.t_attr("pages.docs.namespace_text", "Use tenant and style_version to keep visual identity spaces separate between products or rollout phases."),
             supported_parameters = i18n.t_attr("pages.help.supported_parameters", "Supported Parameters"),
             style_layer_note = i18n.t_attr("pages.help.style_layer_note", "Accessory and expression layers apply to character-style families."),
-            signed_storage_links = i18n.t_attr("pages.help.signed_storage_links", "Signed Storage Links"),
-            signed_storage_links_text = i18n.t_attr("pages.help.signed_storage_links_text", "If this deployment has object storage configured, request a presigned storage link from /v1/avatar/link."),
             open_source = i18n.t_attr("pages.help.open_source", "Open Source"),
             open_source_text = i18n.t_attr("pages.help.open_source_text", "The public site source lives in the GitHub repository and the reusable avatar renderer is published on crates.io."),
             repository = i18n.t_attr("nav.repository", "Repository"),
@@ -4746,20 +4012,22 @@ avatarUrl.search = new URLSearchParams({{
 fn render_docs_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -> String {
     render_page_html(PageHtmlParams {
         page_title: i18n.t("pages.docs.title", "Docs"),
-        description: i18n.t("pages.docs.description", "Reference documentation for the hashavatar.app public avatar API, storage link endpoint, and namespace-aware identity contract."),
+        description: i18n.t("pages.docs.lead", "Reference for public WebP avatar URLs and namespaces."),
         path: "/docs",
-        eyebrow: i18n.t("pages.docs.eyebrow", "API Reference"),
+        eyebrow: format!("{} · {SITE_NAME} {}", i18n.t("pages.docs.eyebrow", "API Reference"), env!("CARGO_PKG_VERSION")),
         lead: i18n.t("pages.docs.lead", "This is the product-facing reference for the public API. The same identity, tenant, style version, avatar family, style options, size, and WebP output are intended to remain stable within a major release."),
         body: format!(
             r#"
 <section class="card">
   <h2>{core_endpoints}</h2>
   <ul>
-    <li><code>GET /v1/avatar</code>: returns an avatar asset directly</li>
-    <li><code>GET /v1/avatar/link</code>: stores the generated avatar in configured object storage and returns signed-link metadata</li>
-    <li><code>GET /avatar/&lt;kind&gt;/&lt;identity&gt;/webp</code>: path-style public avatar URL</li>
-    <li><code>GET /docs/openapi.json</code>: machine-readable API description</li>
+    <li><code>GET {AVATAR_ENDPOINT}</code>: {basic_url}</li>
+    <li><code>GET /v1/avatar</code>: {basic_url}</li>
+    <li><code>GET /avatar/&lt;kind&gt;/&lt;identity&gt;/webp</code>: {path_style}</li>
+    <li><code>GET /docs/openapi.json</code>: {machine_api_label}</li>
   </ul>
+  <p><strong>{cache_label}</strong>: {cache_text}</p>
+  <p dir="ltr"><code>GET</code> / <code>HEAD</code> · <code>ETag</code> &rarr; <code>If-None-Match</code> &rarr; <code>304 Not Modified</code></p>
 </section>
 <section class="card">
   <h2>{operational_endpoints}</h2>
@@ -4769,7 +4037,7 @@ fn render_docs_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -
   <section class="card">
     <h2>{namespace_support}</h2>
     <p>{namespace_text}</p>
-    <pre><code>GET https://{site}/v1/avatar?id=wizard@hashavatar.app&amp;tenant=acme&amp;style_version=v2&amp;algorithm=sha512&amp;kind=wizard&amp;background=white&amp;accessory=hat&amp;color=deep-sea-blue&amp;expression=cool&amp;shape=squircle&amp;format=webp&amp;size=256</code></pre>
+    <pre><code>GET https://{site}{AVATAR_ENDPOINT}?id=demo-42&amp;tenant=acme&amp;style_version={DEFAULT_NAMESPACE_STYLE}&amp;algorithm=sha512&amp;kind=wizard&amp;background=white&amp;accessory=hat&amp;color=deep-sea-blue&amp;expression=cool&amp;shape=squircle&amp;format=webp&amp;size={DEFAULT_SIZE}</code></pre>
   </section>
   <section class="card">
     <h2>{anonymous_ids}</h2>
@@ -4778,20 +4046,21 @@ fn render_docs_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -
   </section>
   <section class="card">
     <h2>{rate_limits}</h2>
-    <p>{rate_limits_text}</p>
+    <p dir="ltr">WebP: {avatar_limit} / {window} s<br><code>/og.png</code>: {og_limit} / {window} s</p>
   </section>
   <section class="card">
     <h2>{timeouts}</h2>
-    <p>{timeouts_text}</p>
+    <p dir="ltr">WebP: {avatar_timeout} s<br><code>/og.png</code>: {og_timeout} s</p>
   </section>
 </div>
 <section class="card">
   <h2>{errors}</h2>
   <ul>
     <li><code>400</code>: {error_bad_request}</li>
-    <li><code>408</code>: {error_timeout}</li>
+    <li><code>408</code>: {timeouts}</li>
     <li><code>429</code>: {error_rate_limit}</li>
-    <li><code>500</code>: {error_internal}</li>
+    <li><code>500 Internal Server Error</code></li>
+    <li><code>503 Service Unavailable</code></li>
   </ul>
 </section>
 <section class="card">
@@ -4800,7 +4069,12 @@ fn render_docs_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -
 </section>
 "#,
             site = SITE_NAME,
+            basic_url = i18n.t_attr("pages.help.basic_url", "Basic URL"),
+            path_style = i18n.t_attr("pages.help.path_style", "Path Style URL"),
+            machine_api_label = i18n.t_attr("form.machine_readable_api", "Machine-Readable API"),
             core_endpoints = i18n.t_attr("pages.docs.core_endpoints", "Core Endpoints"),
+            cache_label = i18n.t_attr("preview.cache", "Cache"),
+            cache_text = i18n.t_attr("preview.cache_text", "public images can be cached by browsers and CDNs"),
             operational_endpoints = i18n.t_attr("pages.docs.operational_endpoints", "Operational Endpoints"),
             operational_text = i18n.t_attr("pages.docs.operational_text", "GET /healthz is public for load balancers and uptime checks. GET /metrics is loopback-only and returns 404 to non-local peers."),
             namespace_support = i18n.t_attr("pages.docs.namespace_support", "Namespace Support"),
@@ -4808,14 +4082,15 @@ fn render_docs_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -
             anonymous_ids = i18n.t_attr("pages.docs.anonymous_ids", "Anonymous IDs"),
             anonymous_text = i18n.t_attr("pages.docs.anonymous_text", "Send an internal stable id or a one-way application hash instead of raw personal data."),
             rate_limits = i18n.t_attr("pages.docs.rate_limits", "Rate Limits"),
-            rate_limits_text = i18n.t_attr("pages.docs.rate_limits_text", "The public service applies origin-side rate limits."),
+            avatar_limit = RateLimitRoute::Avatar.limit(),
+            og_limit = RateLimitRoute::OgImage.limit(),
+            window = RATE_LIMIT_WINDOW.as_secs(),
             timeouts = i18n.t_attr("pages.docs.timeouts", "Timeouts"),
-            timeouts_text = i18n.t_attr("pages.docs.timeouts_text", "Avatar generation and storage operations are bounded by server-side timeouts."),
+            avatar_timeout = Duration::from_millis(AVATAR_TIMEOUT_MS).as_secs(),
+            og_timeout = Duration::from_millis(OG_TIMEOUT_MS).as_secs(),
             errors = i18n.t_attr("pages.docs.errors", "Errors"),
             error_bad_request = i18n.t_attr("pages.docs.error_bad_request", "invalid kind, unsupported algorithm or format, size, or missing identity"),
-            error_timeout = i18n.t_attr("pages.docs.error_timeout", "generation or storage timeout"),
             error_rate_limit = i18n.t_attr("pages.docs.error_rate_limit", "rate limit exceeded"),
-            error_internal = i18n.t_attr("pages.docs.error_internal", "rendering or storage failure"),
             openapi = i18n.t_attr("pages.docs.openapi", "OpenAPI"),
             openapi_text = i18n.t_attr("pages.docs.openapi_text", "For generated clients or tooling, use"),
         ),
@@ -4858,7 +4133,7 @@ fn render_terms_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) 
             no_liability_text = i18n.t_attr("pages.terms.no_liability_text", "We are not responsible for downtime, outages, degraded performance, broken links, cache behavior, lost data, corrupted objects, third-party provider failures, or any direct or indirect damages arising from your use of the service."),
             fallback_text = i18n.t_attr("pages.terms.fallback_text", "If you depend on these avatars in production, you should implement your own fallback behavior, caching strategy, and availability plan."),
             acceptable_use = i18n.t_attr("pages.terms.acceptable_use", "Acceptable Use"),
-            acceptable_use_text = i18n.t_attr("pages.terms.acceptable_use_text", "Do not use the service to overload the infrastructure."),
+            acceptable_use_text = i18n.t_attr("pages.terms.acceptable_use_text", "Do not overload the service, bypass rate limits or cache controls, generate abusive traffic, or use the service for illegal activity."),
             changes = i18n.t_attr("pages.terms.changes", "Changes"),
             changes_text = i18n.t_attr("pages.terms.changes_text", "We may change, limit, suspend, or discontinue the public service at any time and without notice."),
             legal_note = i18n.t_attr("pages.terms.legal_note", "This page is operational guidance, not legal advice."),
@@ -4872,7 +4147,7 @@ fn render_terms_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) 
 fn render_privacy_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -> String {
     render_page_html(PageHtmlParams {
         page_title: i18n.t("pages.privacy.title", "Privacy"),
-        description: i18n.t("pages.privacy.description", "Privacy notice for hashavatar.app covering request data, logs, and optional object storage behavior."),
+        description: i18n.t("pages.privacy.lead", "Privacy notice for hashavatar.app covering request data and logs."),
         path: "/privacy",
         eyebrow: i18n.t("pages.privacy.eyebrow", "Privacy Notice"),
         lead: i18n.t("pages.privacy.lead", "The service is intentionally simple, but a public avatar API still receives some request data in order to function. This page describes that practical baseline."),
@@ -4888,7 +4163,6 @@ fn render_privacy_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n
 <section class="card">
   <h2>{stores}</h2>
   <p>{stores_text}</p>
-  <p>{storage_text}</p>
 </section>
 <section class="card">
   <h2>{telemetry}</h2>
@@ -4918,12 +4192,11 @@ fn render_privacy_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n
             receives_http_metadata = i18n.t_attr("pages.privacy.receives_http_metadata", "standard HTTP metadata handled by the server, reverse proxy, and CDN, such as IP address, user agent, referrer, and request timing"),
             stores = i18n.t_attr("pages.privacy.stores", "What The App Itself Stores"),
             stores_text = i18n.t_attr("pages.privacy.stores_text", "The application does not require user accounts and does not set application cookies by default."),
-            storage_text = i18n.t_attr("pages.privacy.storage_text", "If object storage support is enabled and a signed-link or persistence route is used, the generated avatar file and its object key may be stored in the configured S3-compatible bucket."),
             telemetry = i18n.t_attr("pages.privacy.telemetry", "Privacy-Preserving Telemetry"),
             telemetry_text = i18n.t_attr("pages.privacy.telemetry_text", "If telemetry is enabled by the operator, the app emits aggregate OpenTelemetry metrics."),
             telemetry_limits = i18n.t_attr("pages.privacy.telemetry_limits", "Telemetry does not include raw identifiers, tenant or style namespace values, IP addresses, user agents, referrers, full URLs, cookies, or free-form text."),
             logging = i18n.t_attr("pages.privacy.logging", "Logging And Infrastructure"),
-            logging_text = i18n.t_attr("pages.privacy.logging_text", "Depending on deployment, infrastructure components may keep access logs and operational metadata."),
+            logging_text = i18n.t_attr("pages.privacy.logging_text", "The app does not save generated avatars. Browsers and CDNs such as Cloudflare may cache public images. Access logs can contain the full URL, including your ID."),
             avoid = i18n.t_attr("pages.privacy.avoid", "What To Avoid Sending"),
             avoid_text = i18n.t_attr("pages.privacy.avoid_text", "Email-shaped identifiers are accepted for compatibility, but URLs can appear in infrastructure logs."),
             repository = i18n.t_attr("pages.privacy.repository", "Repository And Crate"),
@@ -4962,6 +4235,7 @@ struct AvatarQuery {
     size: Option<u32>,
     tenant: Option<String>,
     style_version: Option<String>,
+    // Recognise retired options only to avoid silently promising a stored image.
     persist: Option<bool>,
     redirect: Option<bool>,
 }
@@ -5010,14 +4284,12 @@ struct AvatarRequest {
     namespace_style: String,
     kind: AvatarKind,
     background: AvatarBackground,
-    accessory: AvatarAccessory,
+    accessory: Option<AvatarAccessory>,
     color: AvatarColor,
     expression: AvatarExpression,
     shape: AvatarShape,
     format: AvatarRequestFormat,
     size: u32,
-    persist: bool,
-    redirect: bool,
 }
 
 impl std::fmt::Debug for AvatarRequest {
@@ -5034,14 +4306,17 @@ impl std::fmt::Debug for AvatarRequest {
             .field("shape", &self.shape)
             .field("format", &self.format)
             .field("size", &self.size)
-            .field("persist", &self.persist)
-            .field("redirect", &self.redirect)
             .finish()
     }
 }
 
 impl AvatarRequest {
     fn from_query(query: AvatarQuery) -> Result<Self, String> {
+        if query.persist == Some(true) || query.redirect == Some(true) {
+            return Err(
+                "persist and redirect are no longer supported; use the public image URL".into(),
+            );
+        }
         validate_hash_algorithm(query.algorithm.as_deref())?;
         let format = match query.format.as_deref().map(str::trim) {
             Some(raw) if !raw.is_empty() => AvatarRequestFormat::from_str(raw)
@@ -5074,11 +4349,7 @@ impl AvatarRequest {
                 AvatarBackground::Themed,
                 INVALID_AVATAR_BACKGROUND_MESSAGE,
             )?,
-            accessory: parse_avatar_option(
-                query.accessory.as_deref(),
-                DEFAULT_ACCESSORY,
-                INVALID_AVATAR_ACCESSORY_MESSAGE,
-            )?,
+            accessory: parse_accessory_option(query.accessory.as_deref(), DEFAULT_ACCESSORY)?,
             color: parse_avatar_option(
                 query.color.as_deref(),
                 DEFAULT_COLOR,
@@ -5095,9 +4366,7 @@ impl AvatarRequest {
                 INVALID_AVATAR_SHAPE_MESSAGE,
             )?,
             format,
-            size: query.size.unwrap_or(256),
-            persist: query.persist.unwrap_or(false),
-            redirect: query.redirect.unwrap_or(false),
+            size: query.size.unwrap_or(DEFAULT_SIZE),
         };
         request.validate()?;
         Ok(request)
@@ -5113,12 +4382,12 @@ impl AvatarRequest {
         Ok(())
     }
 
-    fn effective_accessory(&self) -> AvatarAccessory {
-        if self.kind.capabilities().supports_accessories() {
-            self.accessory
-        } else {
-            DEFAULT_ACCESSORY
-        }
+    fn effective_accessory(&self) -> Option<AvatarAccessory> {
+        self.accessory.filter(|accessory| {
+            self.kind
+                .capabilities()
+                .supports_accessory_slot(accessory.slot())
+        })
     }
 
     fn effective_expression(&self) -> AvatarExpression {
@@ -5129,161 +4398,17 @@ impl AvatarRequest {
         }
     }
 
-    fn style_options(&self) -> AvatarStyleOptions {
-        AvatarStyleOptions::new(
-            self.kind,
-            self.background,
-            self.effective_accessory(),
-            self.color,
-            self.effective_expression(),
-            self.shape,
-        )
-    }
-}
-
-struct AvatarAsset {
-    body: Vec<u8>,
-    content_type: &'static str,
-    cache_key: SemanticEncodedAssetKey,
-    object_key: String,
-}
-
-#[derive(Serialize)]
-struct AvatarLinkResponse {
-    object_key: String,
-    signed_url: String,
-    expires_in_seconds: u64,
-    content_type: String,
-    cache_key: String,
-}
-
-struct SignedStorageObject {
-    object_key: String,
-    signed_url: String,
-}
-
-struct S3Storage {
-    client: S3Client,
-    bucket: String,
-    prefix: String,
-    presign_ttl: Duration,
-}
-
-impl S3Storage {
-    async fn from_env() -> Result<Option<Self>, Box<dyn std::error::Error>> {
-        let bucket = match std::env::var("HASHAVATAR_S3_BUCKET") {
-            Ok(value) if !value.trim().is_empty() => value,
-            _ => return Ok(None),
+    fn avatar_style(&self) -> Result<AvatarStyle, String> {
+        let accessories = match self.effective_accessory() {
+            Some(accessory) => AccessoryStack::from_slice(&[accessory])
+                .map_err(|_| INVALID_AVATAR_RENDER_MESSAGE.to_string())?,
+            None => AccessoryStack::new(),
         };
-
-        let region =
-            std::env::var("HASHAVATAR_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
-        let endpoint = std::env::var("HASHAVATAR_S3_ENDPOINT")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .map(|value| validated_s3_endpoint(&value))
-            .transpose()
-            .map_err(|message| -> Box<dyn std::error::Error> {
-                format!("HASHAVATAR_S3_ENDPOINT: {message}").into()
-            })?;
-        let force_path_style = std::env::var("HASHAVATAR_S3_PATH_STYLE")
-            .ok()
-            .map(|raw| matches!(raw.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
-            .unwrap_or(false);
-        let raw_prefix =
-            std::env::var("HASHAVATAR_S3_PREFIX").unwrap_or_else(|_| "avatars".to_string());
-        let prefix =
-            normalize_s3_prefix(&raw_prefix).map_err(|message| -> Box<dyn std::error::Error> {
-                format!("HASHAVATAR_S3_PREFIX: {message}").into()
-            })?;
-        let requested_ttl = std::env::var("HASHAVATAR_S3_PRESIGN_TTL_SECONDS")
-            .ok()
-            .and_then(|raw| raw.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_S3_PRESIGN_TTL_SECONDS);
-        let ttl = clamp_s3_presign_ttl_seconds(requested_ttl);
-        if ttl != requested_ttl {
-            tracing::warn!(
-                requested_ttl_seconds = requested_ttl,
-                applied_ttl_seconds = ttl,
-                "clamped S3 presign TTL"
-            );
-        }
-
-        let shared_config = aws_config::defaults(BehaviorVersion::latest())
-            .region(Region::new(region))
-            .load()
-            .await;
-
-        let mut config_builder = S3ConfigBuilder::from(&shared_config);
-        config_builder.set_endpoint_url(None);
-        if let Some(endpoint) = endpoint {
-            config_builder = config_builder.endpoint_url(endpoint);
-        }
-        if force_path_style {
-            config_builder = config_builder.force_path_style(true);
-        }
-
-        Ok(Some(Self {
-            client: S3Client::from_conf(config_builder.build()),
-            bucket,
-            prefix,
-            presign_ttl: Duration::from_secs(ttl),
-        }))
-    }
-
-    async fn store_and_sign(
-        &self,
-        asset: &AvatarAsset,
-        metrics: &Metrics,
-    ) -> Result<SignedStorageObject, Box<dyn std::error::Error>> {
-        let key = format!("{}/{}", self.prefix, asset.object_key);
-        let exists = match self
-            .client
-            .head_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .send()
-            .await
-        {
-            Ok(_) => true,
-            Err(error)
-                if error
-                    .as_service_error()
-                    .is_some_and(|error| error.is_not_found()) =>
-            {
-                false
-            }
-            Err(error) => return Err(Box::new(error)),
-        };
-
-        if exists {
-            metrics.storage_hit_total.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.client
-                .put_object()
-                .bucket(&self.bucket)
-                .key(&key)
-                .body(ByteStream::from(asset.body.clone()))
-                .content_type(asset.content_type)
-                .cache_control("public, max-age=31536000, immutable")
-                .server_side_encryption(ServerSideEncryption::Aes256)
-                .send()
-                .await?;
-            metrics.storage_write_total.fetch_add(1, Ordering::Relaxed);
-        }
-
-        let presigned = self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .presigned(PresigningConfig::expires_in(self.presign_ttl)?)
-            .await?;
-
-        Ok(SignedStorageObject {
-            object_key: key,
-            signed_url: presigned.uri().to_string(),
-        })
+        Ok(AvatarStyle::new(self.kind, self.background, self.shape)
+            .with_palette(self.color)
+            .with_expression(self.effective_expression())
+            .with_accessories(accessories)
+            .with_resolution_policy(StyleResolutionPolicy::AutomaticFallback))
     }
 }
 
@@ -5309,6 +4434,26 @@ mod tests {
             .await
             .expect("response body");
         std::str::from_utf8(&body).expect("utf8 body").to_string()
+    }
+
+    fn test_state() -> AppState {
+        AppState {
+            trusted_proxies: TrustedProxies::default(),
+            rate_limiter: RateLimiter::with_capacity(64),
+            metrics: Metrics::default(),
+            observability: Observability::disabled(),
+        }
+    }
+
+    async fn get_image(app: &Router, path: &str, validator: Option<&str>) -> Response {
+        let mut builder = Request::builder()
+            .uri(path)
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8080))));
+        if let Some(tag) = validator {
+            builder = builder.header(header::IF_NONE_MATCH, tag);
+        }
+        let request = builder.body(axum::body::Body::empty()).unwrap();
+        app.clone().oneshot(request).await.unwrap()
     }
 
     async fn telemetry_request(app: &Router, body: String) -> Response {
@@ -5342,8 +4487,6 @@ mod tests {
             shape: DEFAULT_SHAPE,
             format,
             size: 256,
-            persist: false,
-            redirect: false,
         }
     }
 
@@ -5478,10 +4621,6 @@ mod tests {
             "avatar:203.0.113.10"
         );
         assert_eq!(
-            rate_limit_key(RateLimitRoute::StorageLink, "203.0.113.10"),
-            "storage-link:203.0.113.10"
-        );
-        assert_eq!(
             rate_limit_key(RateLimitRoute::OgImage, "203.0.113.10"),
             "og-image:203.0.113.10"
         );
@@ -5489,25 +4628,19 @@ mod tests {
 
     #[tokio::test]
     async fn rate_limit_response_includes_retry_after() {
-        let state = AppState {
-            storage: None,
-            trusted_proxies: TrustedProxies::default(),
-            rate_limiter: RateLimiter::with_capacity(8),
-            metrics: Metrics::default(),
-            observability: Observability::disabled(),
-        };
+        let state = test_state();
         let headers = HeaderMap::new();
         let peer_ip = IpAddr::from([203, 0, 113, 10]);
 
-        for _ in 0..RateLimitRoute::StorageLink.limit() {
+        for _ in 0..RateLimitRoute::OgImage.limit() {
             assert!(
-                enforce_limits(&state, &headers, peer_ip, RateLimitRoute::StorageLink)
+                enforce_limits(&state, &headers, peer_ip, RateLimitRoute::OgImage)
                     .await
                     .is_ok()
             );
         }
 
-        let response = enforce_limits(&state, &headers, peer_ip, RateLimitRoute::StorageLink)
+        let response = enforce_limits(&state, &headers, peer_ip, RateLimitRoute::OgImage)
             .await
             .expect_err("request should be rate limited");
 
@@ -5524,7 +4657,7 @@ mod tests {
                 .headers()
                 .get("x-ratelimit-limit")
                 .and_then(|value| value.to_str().ok()),
-            Some("30")
+            Some("60")
         );
         assert_eq!(
             response
@@ -5556,51 +4689,6 @@ mod tests {
         assert!(task.await.expect_err("task should panic").is_panic());
 
         assert!(limiter.check("after-poison".to_string(), 1).await.is_ok());
-    }
-
-    #[test]
-    fn s3_presign_ttl_is_bounded_to_sigv4_limits() {
-        assert_eq!(clamp_s3_presign_ttl_seconds(1), 60);
-        assert_eq!(clamp_s3_presign_ttl_seconds(900), 900);
-        assert_eq!(clamp_s3_presign_ttl_seconds(u64::MAX), 604_800);
-    }
-
-    #[test]
-    fn s3_prefix_is_normalized_and_restricted() {
-        assert_eq!(
-            normalize_s3_prefix("/avatars/prod/").as_deref(),
-            Ok("avatars/prod")
-        );
-        assert!(normalize_s3_prefix("../secrets").is_err());
-        assert!(normalize_s3_prefix("avatars//prod").is_err());
-        assert!(normalize_s3_prefix("/").is_err());
-    }
-
-    #[test]
-    fn s3_endpoint_requires_https_except_loopback() {
-        assert!(validated_s3_endpoint("https://s3.example.com").is_ok());
-        assert!(validated_s3_endpoint("http://localhost:9000").is_ok());
-        assert!(validated_s3_endpoint("http://127.0.0.1:9000").is_ok());
-        assert!(validated_s3_endpoint("http://[::1]:9000").is_ok());
-        assert!(validated_s3_endpoint("http://s3.example.com").is_err());
-        assert!(validated_s3_endpoint("ftp://s3.example.com").is_err());
-        assert!(validated_s3_endpoint("https://user:secret@s3.example.com").is_err());
-        assert!(validated_s3_endpoint("https://s3.example.com?bucket=private").is_err());
-    }
-
-    #[test]
-    fn s3_head_object_errors_are_not_collapsed_to_cache_miss() {
-        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
-        let store_source = source
-            .split("async fn store_and_sign(")
-            .nth(1)
-            .and_then(|after_name| after_name.split("let presigned = self").next())
-            .expect("store_and_sign source should be present");
-
-        assert!(store_source.contains("as_service_error()"));
-        assert!(store_source.contains("is_not_found()"));
-        assert!(store_source.contains("server_side_encryption(ServerSideEncryption::Aes256)"));
-        assert!(!store_source.contains(".await\n            .is_ok()"));
     }
 
     fn same_rate_limit_shard_keys(limiter: &RateLimiter, count: usize) -> Vec<String> {
@@ -5670,6 +4758,14 @@ mod tests {
         assert!(!otlp_endpoint_is_secure_or_local(
             "http://collector.example.com/v1/metrics"
         ));
+        for invalid in [
+            "https://",
+            "https://user:password@collector.example.com",
+            "http://localhost:invalid/v1/metrics",
+            "https://collector.example.com/#fragment",
+        ] {
+            assert!(!otlp_endpoint_is_secure_or_local(invalid));
+        }
     }
 
     #[test]
@@ -5766,14 +4862,7 @@ mod tests {
 
     #[tokio::test]
     async fn telemetry_rate_limit_runs_before_json_extraction() {
-        let state = AppState {
-            storage: None,
-            trusted_proxies: TrustedProxies::default(),
-            rate_limiter: RateLimiter::with_capacity(64),
-            metrics: Metrics::default(),
-            observability: Observability::disabled(),
-        };
-        let app = app_router(state);
+        let app = app_router(test_state());
 
         for _ in 0..RateLimitRoute::Telemetry.limit() {
             let response = telemetry_request(&app, "{".to_string()).await;
@@ -5787,14 +4876,7 @@ mod tests {
 
     #[tokio::test]
     async fn request_bodies_are_limited_to_four_kibibytes() {
-        let state = AppState {
-            storage: None,
-            trusted_proxies: TrustedProxies::default(),
-            rate_limiter: RateLimiter::with_capacity(64),
-            metrics: Metrics::default(),
-            observability: Observability::disabled(),
-        };
-        let app = app_router(state);
+        let app = app_router(test_state());
 
         let response = telemetry_request(&app, "x".repeat(MAX_REQUEST_BODY_BYTES + 1)).await;
 
@@ -5812,7 +4894,6 @@ mod tests {
 
         assert_eq!(payload, serde_json::json!({"status": "ok"}));
         assert!(payload.get("service").is_none());
-        assert!(payload.get("s3_enabled").is_none());
         assert!(payload.get("style_version").is_none());
     }
 
@@ -5843,21 +4924,53 @@ mod tests {
         let nonce = CspNonce("testnonce".to_string());
         let policy = content_security_policy(&nonce);
 
-        assert!(policy.contains("style-src 'self' 'nonce-testnonce'"));
-        assert!(policy.contains("script-src 'self' 'nonce-testnonce'"));
+        assert!(policy.contains("style-src 'nonce-testnonce';"));
+        assert!(policy.contains("script-src 'nonce-testnonce';"));
         assert!(!policy.contains("unsafe-inline"));
     }
 
-    #[test]
-    fn non_html_routes_use_static_csp_without_nonce() {
-        assert!(route_uses_inline_html("/"));
-        assert!(route_uses_inline_html("/docs"));
-        assert!(route_uses_inline_html("/de/docs"));
-        assert!(route_uses_inline_html("/fr/privacy"));
-        assert!(!route_uses_inline_html("/v1/avatar"));
-        assert!(!route_uses_inline_html("/og.png"));
-        assert!(!static_content_security_policy().contains("nonce-"));
-        assert!(static_content_security_policy().contains("script-src 'self'"));
+    #[tokio::test]
+    async fn only_generator_pages_allow_same_origin_clipboard_writes() {
+        let app = app_router(test_state());
+        for (path, status, html, can_copy) in [
+            ("/", 200, true, true),
+            ("/de", 200, true, true),
+            ("/ar/", 200, true, true),
+            ("/help", 200, true, false),
+            ("/fr/docs", 200, true, false),
+            ("/privacy", 200, true, false),
+            ("/de/terms", 200, true, false),
+            ("/unknown-locale/", 404, false, false),
+            ("/unknown-locale/help", 404, false, false),
+            ("/healthz", 200, false, false),
+            ("/docs/openapi.json", 200, false, false),
+        ] {
+            let request = Request::builder()
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status, "{path}");
+            let headers = response.headers();
+            let policy = headers
+                .get_all("permissions-policy")
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect::<Vec<_>>()
+                .join(", ");
+            assert!(policy.contains("clipboard-read=()"), "{path}");
+            assert_eq!(
+                policy.contains("clipboard-write=(self)"),
+                can_copy,
+                "{path}"
+            );
+            assert_eq!(policy.contains("clipboard-write=()"), !can_copy, "{path}");
+            let csp = headers["content-security-policy"].to_str().unwrap();
+            assert_eq!(csp.contains("'nonce-"), html, "{path}");
+            if !html {
+                assert_eq!(csp, static_content_security_policy());
+            }
+        }
     }
 
     #[test]
@@ -6035,7 +5148,7 @@ mod tests {
         apply_security_headers(
             html_response.headers_mut(),
             &content_security_policy(&CspNonce("testnonce".to_string())),
-            true,
+            Some(HtmlPage::Generator),
         );
 
         assert_eq!(
@@ -6078,7 +5191,7 @@ mod tests {
         apply_security_headers(
             &mut image_headers,
             &content_security_policy(&CspNonce("testnonce".to_string())),
-            false,
+            None,
         );
 
         assert_eq!(
@@ -6115,34 +5228,9 @@ mod tests {
     }
 
     #[test]
-    fn standard_avatar_response_does_not_emit_signed_storage_headers() {
-        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
-        let serve_avatar_source = source
-            .split("async fn serve_avatar(")
-            .nth(1)
-            .and_then(|after_name| after_name.split("async fn serve_avatar_link(").next())
-            .expect("serve_avatar source should be present");
-        let serve_avatar_link_source = source
-            .split("async fn serve_avatar_link(")
-            .nth(1)
-            .and_then(|after_name| after_name.split("async fn generate_avatar_asset(").next())
-            .expect("serve_avatar_link source should be present");
-
-        assert!(!serve_avatar_source.contains("HeaderName::storage_key()"));
-        assert!(!serve_avatar_source.contains("HeaderName::signed_url()"));
-        assert!(source.contains("async fn serve_avatar_link("));
-        assert!(serve_avatar_link_source.contains("object_key: signed.object_key"));
-        assert!(serve_avatar_link_source.contains("signed_url: signed.signed_url"));
-        assert!(
-            serve_avatar_link_source.contains("cache_key: sha256_hex(&asset.cache_key.to_hex())")
-        );
-        assert!(!serve_avatar_link_source.contains("cache_key: asset.cache_key"));
-    }
-
-    #[test]
     fn rendered_index_applies_csp_nonce_to_inline_blocks() {
         let nonce = CspNonce("testnonce".to_string());
-        let html = render_index_html(&nonce, false, true, i18n(default_locale()));
+        let html = render_index_html(&nonce, true, i18n(default_locale()));
 
         assert!(html.contains(r#"<style nonce="testnonce">"#));
         assert!(html.contains(r#"<script nonce="testnonce">"#));
@@ -6151,14 +5239,14 @@ mod tests {
         assert!(html.contains("/telemetry/page-visible"));
         assert!(html.contains("/telemetry/avatar-generate"));
         assert!(html.contains("window.hashavatarTelemetry?.avatar({"));
-        assert!(html.contains(r#"kind: kindEl.value"#));
+        assert!(html.contains("...styleFor(kind.selectedOptions[0])"));
         assert!(!html.contains("window.hashavatarTelemetry?.avatar({\n        id:"));
     }
 
     #[test]
     fn rendered_index_omits_telemetry_script_when_disabled() {
         let nonce = CspNonce("testnonce".to_string());
-        let html = render_index_html(&nonce, false, false, i18n(default_locale()));
+        let html = render_index_html(&nonce, false, i18n(default_locale()));
 
         assert!(!html.contains("window.hashavatarTelemetry ="));
         assert!(!html.contains("/telemetry/page-visible"));
@@ -6193,127 +5281,42 @@ mod tests {
     fn language_switcher_links_same_page_without_touching_avatar_urls() {
         let nonce = CspNonce("testnonce".to_string());
         let german = i18n(locale_by_id("de-DE").expect("German locale"));
-        let html = render_index_html(&nonce, false, false, german);
+        let html = render_index_html(&nonce, false, german);
 
         assert!(html.contains(r#"<html lang="de-DE" dir="ltr">"#));
         assert!(html.contains("Öffentliche Avatare in Sekunden erzeugen"));
         assert!(html.contains(r#"<details class="language-switcher">"#));
         assert!(html.contains(r#"<input class="language-search" type="search""#));
         assert!(html.contains(r#"<div class="language-list">"#));
-        assert!(html.contains(r#"document.querySelectorAll(".language-switcher")"#));
-        assert!(html.contains(r#"<a href="/">🇪🇺 English (EU)</a>"#));
-        assert!(html.contains(r#"<a href="/en-gb/">🇬🇧 English (UK)</a>"#));
-        assert!(html.contains(r#"<a href="/en-us/">🇺🇸 English (US)</a>"#));
-        assert!(html.contains(r#"<a href="/fr/">🇫🇷 Français</a>"#));
-        assert!(html.contains(r#"<a href="/de/" aria-current="true">🇩🇪 Deutsch</a>"#));
-        assert!(html.contains(r#"<a href="/sv/">🇸🇪 Svenska</a>"#));
-        assert!(html.contains(r#"<a href="/no/">🇳🇴 Norsk</a>"#));
-        assert!(html.contains(r#"<a href="/nl/">🇳🇱 Nederlands</a>"#));
-        assert!(html.contains(r#"<a href="/fi/">🇫🇮 Suomi</a>"#));
-        assert!(html.contains(r#"<a href="/is/">🇮🇸 Íslenska</a>"#));
-        assert!(html.contains(r#"<a href="/es/">🇪🇸 Español</a>"#));
-        assert!(html.contains(r#"<a href="/pt/">🇵🇹 Português</a>"#));
-        assert!(html.contains(r#"<a href="/it/">🇮🇹 Italiano</a>"#));
-        assert!(html.contains(r#"<a href="/ja/">🇯🇵 日本語</a>"#));
-        assert!(html.contains(r#"<a href="/zh/">🇨🇳 简体中文</a>"#));
-        assert!(html.contains(r#"<a href="/zh-tw/">🇹🇼 繁體中文</a>"#));
-        assert!(html.contains(r#"<a href="/vi/">🇻🇳 Tiếng Việt</a>"#));
-        assert!(html.contains(r#"<a href="/th/">🇹🇭 ไทย</a>"#));
-        assert!(html.contains(r#"<a href="/hi/">🇮🇳 हिन्दी</a>"#));
-        assert!(html.contains(r#"<a href="/bn/">🇮🇳 বাংলা</a>"#));
-        assert!(html.contains(r#"<a href="/ta/">🇮🇳 தமிழ்</a>"#));
-        assert!(html.contains(r#"<a href="/eo/">🌐 Esperanto</a>"#));
-        assert!(html.contains(r#"<a href="/da/">🇩🇰 Dansk</a>"#));
-        assert!(html.contains(r#"<a href="/la/">🇻🇦 Latina</a>"#));
-        assert!(html.contains(r#"<a href="/gsw/">🇨🇭 Schwiizerdütsch</a>"#));
-        assert!(html.contains(r#"<a href="/ko/">🇰🇷 한국어</a>"#));
-        assert!(html.contains(r#"<a href="/ru/">🇷🇺 Русский</a>"#));
-        assert!(html.contains(r#"<a href="/uk/">🇺🇦 Українська</a>"#));
-        assert!(html.contains(r#"<a href="/vlaams/">🇧🇪 Vlaams</a>"#));
-        assert!(html.contains(r#"<a href="/fr-be/">🇧🇪 Français (Belgique)</a>"#));
-        assert!(html.contains(r#"<a href="/fr-ca/">🇨🇦 Français (Canada)</a>"#));
-        assert!(html.contains(r#"<a href="/en-ca/">🇨🇦 English (Canada)</a>"#));
-        assert!(html.contains(r#"<a href="/tr/">🇹🇷 Türkçe</a>"#));
-        assert!(html.contains(r#"<a href="/lt/">🇱🇹 Lietuvių</a>"#));
-        assert!(html.contains(r#"<a href="/lv/">🇱🇻 Latviešu</a>"#));
-        assert!(html.contains(r#"<a href="/pl/">🇵🇱 Polski</a>"#));
-        assert!(html.contains(r#"<a href="/el/">🇬🇷 Ελληνικά</a>"#));
-        assert!(html.contains(r#"<a href="/hu/">🇭🇺 Magyar</a>"#));
-        assert!(html.contains(r#"<a href="/et/">🇪🇪 Eesti</a>"#));
-        assert!(html.contains(r#"<a href="/ovd/">🇸🇪 Övdalsk</a>"#));
-        assert!(html.contains(r#"<a href="/bg/">🇧🇬 Български</a>"#));
-        assert!(html.contains(r#"<a href="/cs/">🇨🇿 Čeština</a>"#));
-        assert!(html.contains(r#"<a href="/hr/">🇭🇷 Hrvatski</a>"#));
-        assert!(html.contains(r#"<a href="/be/">🇧🇾 Беларуская</a>"#));
-        assert!(html.contains(r#"<a href="/ga/">🇮🇪 Gaeilge</a>"#));
-        assert!(html.contains(r#"<a href="/lb/">🇱🇺 Lëtzebuergesch</a>"#));
-        assert!(html.contains(r#"<a href="/ro/">🇷🇴 Română</a>"#));
-        assert!(html.contains(r#"<a href="/sr/">🇷🇸 Српски</a>"#));
-        assert!(html.contains(r#"<a href="/nap/">🇮🇹 Napulitano</a>"#));
-        assert!(html.contains(r#"<a href="/sk/">🇸🇰 Slovenčina</a>"#));
-        assert!(html.contains(r#"<a href="/sl/">🇸🇮 Slovenščina</a>"#));
-        assert!(html.contains(r#"<a href="/fy/">🇳🇱 Frysk</a>"#));
-        assert!(html.contains(r#"<a href="/se/">🇳🇴 Davvisámegiella</a>"#));
-        assert!(html.contains(r#"<a href="/scn/">🇮🇹 Sicilianu</a>"#));
-        assert!(html.contains(r#"<a href="/ar/">🌐 العربية الفصحى</a>"#));
-        assert!(html.contains(r#"<a href="/ar-ae/">🇦🇪 العربية الإماراتية</a>"#));
-        assert!(html.contains(r#"<a href="/ar-eg/">🇪🇬 العربية المصرية</a>"#));
-        assert!(html.contains(r#"<a href="/ar-sa/">🇸🇦 العربية السعودية</a>"#));
-        assert!(html.contains(r#"<a href="/id/">🇮🇩 Bahasa Indonesia</a>"#));
-        assert!(html.contains(r#"<a href="/ur/">🇵🇰 اردو</a>"#));
-        assert!(html.contains(r#"<a href="/mr/">🇮🇳 मराठी</a>"#));
-        assert!(html.contains(r#"<a href="/jv/">🇮🇩 Basa Jawa</a>"#));
-        assert!(html.contains(r#"<a href="/pt-br/">🇧🇷 Português (Brasil)</a>"#));
-        assert!(html.contains(r#"<a href="/es-mx/">🇲🇽 Español (México)</a>"#));
-        assert!(html.contains(r#"<a href="/ms/">🇲🇾 Bahasa Melayu</a>"#));
-        assert!(html.contains(r#"<a href="/fil/">🇵🇭 Filipino</a>"#));
-        assert!(html.contains(r#"<a href="/fa/">🇮🇷 فارسی</a>"#));
-        assert!(html.contains(r#"<a href="/he/">🇮🇱 עברית</a>"#));
-        assert!(html.contains(r#"<a href="/sw/">🇰🇪 Kiswahili</a>"#));
-        assert!(html.contains(r#"<a href="/pa/">🇮🇳 ਪੰਜਾਬੀ</a>"#));
-        assert!(html.contains(r#"<a href="/te/">🇮🇳 తెలుగు</a>"#));
-        assert!(html.contains(r#"<a href="/gu/">🇮🇳 ગુજરાતી</a>"#));
-        assert!(html.contains(r#"<a href="/kn/">🇮🇳 ಕನ್ನಡ</a>"#));
-        assert!(html.contains(r#"<a href="/ml/">🇮🇳 മലയാളം</a>"#));
-        assert!(html.contains(r#"<a href="/ne/">🇳🇵 नेपाली</a>"#));
-        assert!(html.contains(r#"<a href="/si/">🇱🇰 සිංහල</a>"#));
-        assert!(html.contains(r#"<a href="/my/">🇲🇲 မြန်မာ</a>"#));
-        assert!(html.contains(r#"<a href="/km/">🇰🇭 ភាសាខ្មែរ</a>"#));
-        assert!(html.contains(r#"<a href="/lo/">🇱🇦 ລາວ</a>"#));
-        assert!(html.contains(r#"<a href="/mn/">🇲🇳 Монгол</a>"#));
-        assert!(html.contains(r#"<a href="/ha/">🇳🇬 Hausa</a>"#));
-        assert!(html.contains(r#"<a href="/yo/">🇳🇬 Yorùbá</a>"#));
-        assert!(html.contains(r#"<a href="/ig/">🇳🇬 Igbo</a>"#));
-        assert!(html.contains(r#"<a href="/am/">🇪🇹 አማርኛ</a>"#));
-        assert!(html.contains(r#"<a href="/om/">🇪🇹 Afaan Oromoo</a>"#));
-        assert!(html.contains(r#"<a href="/so/">🇸🇴 Soomaali</a>"#));
-        assert!(html.contains(r#"<a href="/zu/">🇿🇦 isiZulu</a>"#));
-        assert!(html.contains(r#"<a href="/af/">🇿🇦 Afrikaans</a>"#));
-        assert!(html.contains(r#"<a href="/ca/">🇪🇸 Català</a>"#));
-        assert!(html.contains(r#"<a href="/eu/">🇪🇸 Euskara</a>"#));
-        assert!(html.contains(r#"<a href="/gl/">🇪🇸 Galego</a>"#));
-        assert!(html.contains(r#"<a href="/cy/">🏴 Cymraeg</a>"#));
-        assert!(html.contains(r#"<a href="/sq/">🇦🇱 Shqip</a>"#));
-        assert!(html.contains(r#"<a href="/bs/">🇧🇦 Bosanski</a>"#));
-        assert!(html.contains(r#"<a href="/mk/">🇲🇰 Македонски</a>"#));
-        assert!(html.contains(r#"<a href="/mt/">🇲🇹 Malti</a>"#));
-        assert!(html.contains(r#"<a href="/hy/">🇦🇲 Հայերեն</a>"#));
-        assert!(html.contains(r#"<a href="/ka/">🇬🇪 ქართული</a>"#));
-        assert!(html.contains(r#"<a href="/az/">🇦🇿 Azərbaycanca</a>"#));
-        assert!(html.contains(r#"<a href="/kk/">🇰🇿 Қазақша</a>"#));
-        assert!(html.contains(r#"<a href="/uz/">🇺🇿 Oʻzbekcha</a>"#));
-        assert!(html.contains(r#"<a href="/ky/">🇰🇬 Кыргызча</a>"#));
-        assert!(html.contains(r#"<a href="/tg/">🇹🇯 Тоҷикӣ</a>"#));
-        assert!(html.contains(r#"<a href="/tk/">🇹🇲 Türkmençe</a>"#));
-        assert!(html.contains(r#"<a href="/ps/">🇦🇫 پښتو</a>"#));
-        assert!(html.contains(r#"<a href="/ckb/">🇮🇶 کوردیی ناوەندی</a>"#));
-        assert!(html.contains(r#"<a href="/ku/">🌐 Kurdî</a>"#));
-        assert!(html.contains(r#"<a href="/ti/">🇪🇷 ትግርኛ</a>"#));
-        assert!(html.contains(r#"<a href="/rw/">🇷🇼 Kinyarwanda</a>"#));
-        assert!(html.contains(r#"<a href="/mg/">🇲🇬 Malagasy</a>"#));
-        assert!(html.contains(r#"<a href="/sn/">🇿🇼 chiShona</a>"#));
-        assert!(html.contains(r#"<a href="/xh/">🇿🇦 isiXhosa</a>"#));
-        assert!(html.contains("/v1/avatar?id=cat@hashavatar.app"));
+        let docs = render_language_switcher(german, "/docs");
+        assert_eq!(docs.matches(r#"aria-current="true""#).count(), 1);
+        assert!(docs.contains(r#"href="/de/docs" lang="de-DE" dir="auto" aria-current="true""#));
+        for locale in locales() {
+            let prefix = if locale.locale_id == DEFAULT_LOCALE_ID {
+                String::new()
+            } else {
+                format!("/{}", locale.url_prefix)
+            };
+            for (document, suffix) in [(&html, "/"), (&docs, "/docs")] {
+                let link = format!(
+                    r#"<a href="{prefix}{suffix}" lang="{}" dir="auto""#,
+                    locale.html_lang
+                );
+                let label =
+                    escape_html_attribute(&format!("{} {}", locale.flag, locale.display_name));
+                let (_, after_link) = document
+                    .split_once(&link)
+                    .unwrap_or_else(|| panic!("missing {link}"));
+                assert!(
+                    after_link
+                        .split_once("</a>")
+                        .unwrap()
+                        .0
+                        .ends_with(&format!(">{label}"))
+                );
+            }
+        }
+        assert!(html.contains(&escape_html_attribute(&default_avatar_url())));
         assert!(!html.contains("/de/v1/avatar"));
     }
 
@@ -6321,13 +5324,29 @@ mod tests {
     fn arabic_locale_renders_rtl_shell_without_reversing_urls() {
         let nonce = CspNonce("testnonce".to_string());
         let arabic = i18n(locale_by_id("ar-AE").expect("Arabic locale"));
-        let html = render_index_html(&nonce, false, false, arabic);
+        let html = render_index_html(&nonce, false, arabic);
 
         assert!(html.contains(r#"<html lang="ar-AE" dir="rtl">"#));
         assert!(html.contains("إنشاء أفاتار عام"));
         assert!(html.contains(r#"<div id="avatar-url" class="url-text">"#));
         assert!(html.contains("pre, code, .url-text"));
         assert!(html.contains("direction: ltr;"));
+    }
+
+    #[test]
+    fn localized_demo_keeps_one_public_url_and_discloses_caching() {
+        let nonce = CspNonce("test".into());
+        let url = escape_html_attribute(&default_avatar_url());
+        for locale in locales() {
+            let language = i18n(locale);
+            let page = render_index_html(&nonce, false, language);
+            assert_eq!(page.matches(&url).count(), 3, "{}", locale.locale_id);
+            let notice = language.t("pages.privacy.logging_text", "");
+            assert!(notice.contains("Cloudflare"), "{}", locale.locale_id);
+            let policy = render_privacy_html(&nonce, false, language);
+            assert!(policy.contains(&escape_html_attribute(&notice)));
+            assert!(!page.contains("/v1/avatar/link"));
+        }
     }
 
     #[test]
@@ -6351,31 +5370,9 @@ mod tests {
     }
 
     #[test]
-    fn rendered_index_disables_signed_link_fetches_without_storage() {
-        let nonce = CspNonce("testnonce".to_string());
-        let html = render_index_html(&nonce, false, false, i18n(default_locale()));
-
-        assert!(html.contains("const storageLinksEnabled = false;"));
-        assert!(
-            html.contains(r#"id="copy-signed-button" type="button" class="secondary" disabled"#)
-        );
-    }
-
-    #[test]
-    fn rendered_index_enables_signed_link_fetches_with_storage() {
-        let nonce = CspNonce("testnonce".to_string());
-        let html = render_index_html(&nonce, true, false, i18n(default_locale()));
-
-        assert!(html.contains("const storageLinksEnabled = true;"));
-        assert!(
-            !html.contains(r#"id="copy-signed-button" type="button" class="secondary" disabled"#)
-        );
-    }
-
-    #[test]
     fn rendered_index_exposes_avatar_style_controls() {
         let nonce = CspNonce("testnonce".to_string());
-        let html = render_index_html(&nonce, false, false, i18n(default_locale()));
+        let html = render_index_html(&nonce, false, i18n(default_locale()));
 
         assert!(html.contains(r#"<select id="accessory">"#));
         assert!(html.contains(r#"<select id="color">"#));
@@ -6407,26 +5404,87 @@ mod tests {
                 "missing background option {background}"
             );
         }
-        assert!(html.contains("syncStyleLayerAvailability();"));
-        assert!(html.contains("accessoryEl.disabled = !supportsLayers;"));
-        assert!(html.contains("accessory: accessoryEl.value"));
-        assert!(html.contains("color: colorEl.value"));
-        assert!(html.contains("expression: expressionEl.value"));
-        assert!(html.contains("shape: shapeEl.value"));
         assert!(!html.contains("algorithm-options"));
         assert!(!html.contains(r#"id="format""#));
-        assert!(html.contains(r#"algorithm: "sha512""#));
-        assert!(html.contains(r#"format: "webp""#));
-        assert!(html.contains("id: preset.id"));
-        assert!(html.contains(r#"el.addEventListener("input", scheduleFullRefresh);"#));
-        assert!(html.contains("refreshNowWithPresets();"));
-        assert!(!html.contains(r#"el.addEventListener("input", renderPresetPage);"#));
+        assert_eq!(
+            html.matches("data-supports-layers=").count(),
+            AvatarKind::ALL.len()
+        );
+        assert!(html.contains(&format!(r#"data-page-size="{PRESET_PAGE_SIZE}""#)));
+        assert!(html.contains(&format!(r#"data-max-bytes="{MAX_ID_BYTES}""#)));
+        assert!(html.contains(&format!(
+            r#"data-namespace-limit="{MAX_NAMESPACE_COMPONENT_BYTES}""#
+        )));
+    }
+
+    #[test]
+    fn initial_demo_links_and_preview_use_one_renderable_url() {
+        let url = default_avatar_url();
+        let html = render_index_html(&CspNonce("test".into()), false, i18n(default_locale()));
+        assert_eq!(html.matches(&escape_html_attribute(&url)).count(), 3);
+        let uri = url.parse::<axum::http::Uri>().unwrap();
+        let Query(query) = Query::<AvatarQuery>::try_from_uri(&uri).unwrap();
+        assert_eq!(query.algorithm.as_deref(), Some("sha512"));
+        assert_eq!(query.format.as_deref(), Some("webp"));
+        let request = AvatarRequest::from_query(query).unwrap();
+        assert_eq!(request.identity, DEFAULT_ID);
+        assert_eq!(request.kind, AvatarKind::Cat);
+        assert_eq!(request.namespace_style, DEFAULT_NAMESPACE_STYLE);
+        assert_eq!(uri.path(), AVATAR_ENDPOINT);
+        assert!(build_avatar_asset(&request).is_ok());
+    }
+
+    #[test]
+    fn public_references_match_the_demo_and_renderer() {
+        let api = openapi_document();
+        assert_eq!(api["info"]["version"], env!("CARGO_PKG_VERSION"));
+        let parameters = api["paths"][AVATAR_ENDPOINT]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+        let demo = url::Url::parse(SITE_URL)
+            .unwrap()
+            .join(&default_avatar_url())
+            .unwrap();
+        let defaults = demo
+            .query_pairs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut count = 0;
+        for param in parameters.iter().filter(|p| p["in"] == "query") {
+            let name = param["name"].as_str().unwrap();
+            let schema = &param["schema"];
+            let expected = &defaults[name];
+            if name == "size" {
+                assert_eq!(schema["default"], expected.parse::<u32>().unwrap());
+                assert_eq!(schema["minimum"], MIN_SIZE);
+                assert_eq!(schema["maximum"], MAX_SIZE);
+            } else {
+                assert_eq!(schema["default"], expected.as_ref(), "{name}");
+            }
+            if let Some(values) = schema["enum"].as_array() {
+                assert!(values.contains(&schema["default"]), "{name}");
+            }
+            count += 1;
+        }
+        assert_eq!(count, defaults.len());
+        let nonce = CspNonce("test".into());
+        let choices = help_choices_html();
+        for kind in AvatarKind::ALL {
+            assert!(choices.contains(&format!("<code>{}</code>", kind.as_str())));
+        }
+        for locale in locales() {
+            let help = render_help_html(&nonce, false, i18n(locale));
+            assert!(help.contains(&choices), "{}", locale.locale_id);
+            assert!(help.contains(&format!("style_version={DEFAULT_NAMESPACE_STYLE}")));
+            let docs = render_docs_html(&nonce, false, i18n(locale));
+            assert!(docs.contains(concat!("hashavatar.app ", env!("CARGO_PKG_VERSION"))));
+            assert!(docs.contains("/docs/openapi.json"));
+        }
     }
 
     #[test]
     fn public_docs_do_not_advertise_metrics_as_public_api() {
         let nonce = CspNonce("testnonce".to_string());
-        let index_html = render_index_html(&nonce, false, false, i18n(default_locale()));
+        let index_html = render_index_html(&nonce, false, i18n(default_locale()));
         let docs_html = render_docs_html(&nonce, false, i18n(default_locale()));
         let openapi = openapi_document();
 
@@ -6434,6 +5492,14 @@ mod tests {
         assert!(docs_html.contains("loopback-only"));
         assert!(docs_html.contains("returns 404 to non-local peers"));
         assert!(openapi["paths"].get("/metrics").is_none());
+        assert_eq!(openapi["paths"].as_object().unwrap().len(), 3);
+        assert!(openapi["paths"][AVATAR_ENDPOINT]["get"].is_object());
+        assert_eq!(
+            openapi["paths"][AVATAR_ENDPOINT],
+            openapi["paths"]["/v1/avatar"]
+        );
+        assert!(openapi["paths"].get("/v1/avatar/link").is_none());
+        assert!(docs_html.contains(AVATAR_ENDPOINT));
     }
 
     #[test]
@@ -6473,8 +5539,6 @@ mod tests {
         let escaped = json_script_string("line\u{2028}paragraph\u{2029}end", "fallback");
 
         assert_eq!(escaped, r#""line\u2028paragraph\u2029end""#);
-        assert!(!preset_examples_json().contains('\u{2028}'));
-        assert!(!preset_examples_json().contains('\u{2029}'));
     }
 
     #[test]
@@ -6485,14 +5549,112 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn public_avatar_routes_return_the_same_cacheable_webp() {
+        let app = app_router(test_state());
+        let canonical = default_avatar_url();
+        let mut first = None;
+        for path in [
+            canonical.as_str(),
+            "/v1/avatar?id=cat%40hashavatar.app",
+            "/avatar/cat/cat%40hashavatar.app/webp",
+        ] {
+            let response = get_image(&app, path, None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let headers = response.headers();
+            assert_eq!(headers[header::CONTENT_TYPE], "image/webp");
+            assert_eq!(
+                headers[header::CACHE_CONTROL],
+                "public, max-age=86400, s-maxage=31536000, immutable"
+            );
+            for name in ["cdn-cache-control", "cloudflare-cdn-cache-control"] {
+                assert_eq!(headers[name], "public, max-age=31536000, immutable");
+            }
+            assert_eq!(headers["cross-origin-resource-policy"], "cross-origin");
+            assert!(!headers.contains_key(header::SET_COOKIE));
+            let tag = headers[header::ETAG].clone();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(tag, etag_for(&body));
+            assert_eq!(&body, first.get_or_insert_with(|| body.clone()));
+        }
+    }
+
+    #[tokio::test]
+    async fn avatar_revalidation_matches_only_the_current_representation() {
+        let app = app_router(test_state());
+        let response = get_image(&app, AVATAR_ENDPOINT, None).await;
+        let tag = response.headers()[header::ETAG].to_str().unwrap();
+        let list = format!("\"unrelated\", W/{tag}");
+        for validator in [tag, &list, "*"] {
+            let cached = get_image(&app, AVATAR_ENDPOINT, Some(validator)).await;
+            assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+            for name in [
+                header::ETAG,
+                header::CACHE_CONTROL,
+                HeaderName::cdn_cache_control(),
+                HeaderName::cloudflare_cache_control(),
+            ] {
+                assert_eq!(cached.headers()[&name], response.headers()[&name]);
+            }
+            assert!(response_text(cached).await.is_empty());
+        }
+        let changed = get_image(&app, "/v1/avatar.webp?size=128", Some(tag)).await;
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert_ne!(changed.headers()[header::ETAG], tag);
+    }
+
+    #[tokio::test]
+    async fn retired_routes_and_invalid_images_are_not_cached_or_rendered() {
+        let state = test_state();
+        let app = app_router(state.clone());
+        for (path, status) in [
+            ("/v1/avatar/link", StatusCode::NOT_FOUND),
+            ("/v1/avatar?persist=true", StatusCode::BAD_REQUEST),
+            ("/v1/avatar.webp?redirect=true", StatusCode::BAD_REQUEST),
+            ("/v1/avatar.webp?size=bad", StatusCode::BAD_REQUEST),
+            ("/v1/avatar.webp?size=1", StatusCode::BAD_REQUEST),
+        ] {
+            let response = get_image(&app, path, None).await;
+            assert_eq!(response.status(), status, "{path}");
+            let headers = response.headers();
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store, max-age=0");
+            assert!(!headers.contains_key("cloudflare-cdn-cache-control"));
+            assert!(!headers.contains_key(header::LOCATION));
+        }
+        assert_eq!(state.metrics.snapshot().avatar_rendered_total, 0);
+    }
+
+    #[tokio::test]
+    async fn public_avatar_aliases_share_one_rate_limit() {
+        let state = test_state();
+        let headers = HeaderMap::new();
+        let route = RateLimitRoute::Avatar;
+        for _ in 0..route.limit() {
+            enforce_limits(&state, &headers, IpAddr::from([127, 0, 0, 1]), route)
+                .await
+                .unwrap();
+        }
+        let app = app_router(state);
+        for path in [AVATAR_ENDPOINT, "/v1/avatar", "/avatar/cat/example/webp"] {
+            let response = get_image(&app, path, None).await;
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store, max-age=0"
+            );
+        }
+    }
+
     #[test]
     fn etag_uses_full_sha256_digest() {
         let identity = AvatarIdentity::new("etag@example.com").expect("valid identity");
-        let cache_key = HashavatarRequest::builder(identity)
+        let prepared = HashavatarRequest::builder(identity)
             .prepare()
-            .expect("request should prepare")
-            .encoded_asset_key(AvatarOutputFormat::WebP);
-        let etag = etag_for(&cache_key);
+            .expect("request should prepare");
+        let asset = encode(&prepared, AvatarOutputFormat::WebP).expect("webp should encode");
+        let etag = etag_for(asset.bytes());
         let raw = etag.trim_matches('"');
 
         assert_eq!(etag.len(), 66);
@@ -6658,13 +5820,7 @@ mod tests {
     #[tokio::test]
     async fn og_namespace_error_does_not_reflect_input() {
         let reflected = "public<script>alert(1)</script>";
-        let state = AppState {
-            storage: None,
-            trusted_proxies: TrustedProxies::default(),
-            rate_limiter: RateLimiter::with_capacity(8),
-            metrics: Metrics::default(),
-            observability: Observability::disabled(),
-        };
+        let state = test_state();
         let response = og_png(
             State(state),
             ConnectInfo("127.0.0.1:8080".parse().expect("peer address")),
@@ -6688,13 +5844,7 @@ mod tests {
 
     #[tokio::test]
     async fn og_png_rejects_oversized_identity_before_rendering() {
-        let state = AppState {
-            storage: None,
-            trusted_proxies: TrustedProxies::default(),
-            rate_limiter: RateLimiter::with_capacity(8),
-            metrics: Metrics::default(),
-            observability: Observability::disabled(),
-        };
+        let state = test_state();
         let response = og_png(
             State(state),
             ConnectInfo("127.0.0.1:8080".parse().expect("peer address")),
@@ -6711,58 +5861,6 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = response_text(response).await;
         assert!(body.contains("identity must be at most"));
-    }
-
-    #[tokio::test]
-    async fn persisted_avatar_requests_use_storage_rate_limit() {
-        let state = AppState {
-            storage: None,
-            trusted_proxies: TrustedProxies::default(),
-            rate_limiter: RateLimiter::with_capacity(64),
-            metrics: Metrics::default(),
-            observability: Observability::disabled(),
-        };
-        let headers = HeaderMap::new();
-        let peer_addr: SocketAddr = "127.0.0.1:8080".parse().expect("peer address");
-
-        for _ in 0..RateLimitRoute::StorageLink.limit() {
-            assert!(
-                enforce_limits(
-                    &state,
-                    &headers,
-                    peer_addr.ip(),
-                    RateLimitRoute::StorageLink
-                )
-                .await
-                .is_ok()
-            );
-        }
-
-        let response = query_avatar(
-            State(state),
-            ConnectInfo(peer_addr),
-            headers,
-            Query(AvatarQuery {
-                algorithm: None,
-                id: Some(DEFAULT_ID.to_string()),
-                kind: None,
-                background: None,
-                accessory: None,
-                color: None,
-                expression: None,
-                shape: None,
-                format: None,
-                size: None,
-                tenant: None,
-                style_version: None,
-                persist: Some(true),
-                redirect: None,
-            }),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert!(response.headers().contains_key(header::RETRY_AFTER));
     }
 
     #[test]
@@ -6818,7 +5916,7 @@ mod tests {
 
     #[tokio::test]
     async fn internal_error_does_not_expose_details() {
-        let response = internal_error("s3 bucket hashavatar-private in eu-north-1 denied");
+        let response = internal_error("renderer hashavatar-private in eu-north-1 failed");
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
@@ -6834,8 +5932,72 @@ mod tests {
         let request = test_avatar_request(AvatarRequestFormat::Webp);
         let asset = build_avatar_asset(&request).expect("webp avatar should render");
 
-        assert_eq!(asset.content_type, "image/webp");
-        assert!(asset.body.starts_with(b"RIFF"));
+        assert_eq!(asset.metadata().media_type(), "image/webp");
+        assert!(asset.bytes().starts_with(b"RIFF"));
+    }
+
+    #[test]
+    fn website_adapter_renders_complete_catalog() {
+        for kind in AvatarKind::ALL {
+            let mut request = test_avatar_request(AvatarRequestFormat::Webp);
+            request.identity = format!("{}@hashavatar.app", kind.as_str());
+            request.kind = kind;
+            request.size = MIN_SIZE;
+
+            let asset = build_avatar_asset(&request).unwrap_or_else(|error| {
+                panic!(
+                    "{} should render through the website: {error}",
+                    kind.as_str()
+                )
+            });
+            assert!(asset.bytes().starts_with(b"RIFF"));
+        }
+
+        for background in AvatarBackground::ALL {
+            let mut request = test_avatar_request(AvatarRequestFormat::Webp);
+            request.background = background;
+            request.size = MIN_SIZE;
+
+            let asset = build_avatar_asset(&request).unwrap_or_else(|error| {
+                panic!(
+                    "{} should render through the website: {error}",
+                    background.as_str()
+                )
+            });
+            assert!(asset.bytes().starts_with(b"RIFF"));
+        }
+    }
+
+    #[test]
+    fn website_adapter_accepts_all_style_names() {
+        for kind in AvatarKind::ALL {
+            assert_eq!(AvatarKind::from_avatar_name(kind.as_str()), Some(kind));
+        }
+        for background in AvatarBackground::ALL {
+            assert_eq!(
+                AvatarBackground::from_avatar_name(background.as_str()),
+                Some(background)
+            );
+        }
+        for accessory in AvatarAccessory::ALL {
+            assert_eq!(
+                parse_accessory_name(accessory.as_str()),
+                Some(Some(accessory))
+            );
+        }
+        assert_eq!(parse_accessory_name("none"), Some(None));
+        for color in AvatarColor::ALL {
+            assert_eq!(AvatarColor::from_avatar_name(color.as_str()), Some(color));
+        }
+        for expression in AvatarExpression::ALL {
+            assert_eq!(
+                AvatarExpression::from_avatar_name(expression.as_str()),
+                Some(expression)
+            );
+        }
+        for shape in AvatarShape::ALL {
+            assert_eq!(AvatarShape::from_avatar_name(shape.as_str()), Some(shape));
+        }
     }
 
     #[test]
@@ -6845,14 +6007,15 @@ mod tests {
         let budget = prepared.resource_budget();
         let expected_surface_bytes = request.size as usize * request.size as usize * 4;
 
-        assert_eq!(budget.spec(), prepared.spec());
-        assert_eq!(budget.minimum_rgba8_stride(), request.size as usize * 4);
-        assert_eq!(budget.minimum_rgba8_surface_bytes(), expected_surface_bytes);
-        assert_eq!(budget.render_into_temporary_bytes(), expected_surface_bytes);
-        assert_eq!(
-            budget.encode_vec_known_base_bytes(),
-            Some(expected_surface_bytes * 2)
-        );
+        assert_eq!(budget.scene_report(), prepared.scene_report());
+        assert_eq!(budget.canonical_rgba_bytes(), expected_surface_bytes);
+        assert!(budget.estimated_pixel_tests() > 0);
+
+        let encoded = encode(&prepared, AvatarOutputFormat::WebP).expect("webp should encode");
+        let format_budget = encoded.metadata().resource_budget();
+        assert_eq!(format_budget.canonical_rgba_bytes(), expected_surface_bytes);
+        assert_eq!(format_budget.hashavatar_scratch_bytes(), 0);
+        assert!(!format_budget.codec_scratch_is_bounded());
     }
 
     #[test]
@@ -6864,11 +6027,14 @@ mod tests {
         other_request.identity = "another-user:cat:themed:webp".to_string();
         let other_asset = build_avatar_asset(&other_request).expect("avatar should render");
 
-        let cache_key = asset.cache_key.to_hex();
+        let cache_key = asset.metadata().semantic_key().to_hex();
         assert_eq!(cache_key.len(), 64);
         assert!(cache_key.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert!(!cache_key.contains("user:cat:themed:webp"));
-        assert_ne!(asset.cache_key, other_asset.cache_key);
+        assert_ne!(
+            asset.metadata().semantic_key(),
+            other_asset.metadata().semantic_key()
+        );
     }
 
     #[test]
@@ -6938,12 +6104,8 @@ mod tests {
             INVALID_AVATAR_BACKGROUND_MESSAGE
         );
         assert_eq!(
-            parse_avatar_option(
-                Some("not-an-accessory"),
-                DEFAULT_ACCESSORY,
-                INVALID_AVATAR_ACCESSORY_MESSAGE,
-            )
-            .expect_err("unknown accessory"),
+            parse_accessory_option(Some("not-an-accessory"), DEFAULT_ACCESSORY)
+                .expect_err("unknown accessory"),
             INVALID_AVATAR_ACCESSORY_MESSAGE
         );
         assert_eq!(
@@ -7011,28 +6173,41 @@ mod tests {
         let base_asset = build_avatar_asset(&base).expect("base avatar should render");
 
         let mut request = base;
-        request.accessory = AvatarAccessory::Glasses;
+        request.accessory = Some(AvatarAccessory::Glasses);
         request.color = AvatarColor::Gold;
         request.expression = AvatarExpression::Happy;
         request.shape = AvatarShape::Circle;
 
         let styled_asset = build_avatar_asset(&request).expect("styled avatar should render");
 
-        assert_eq!(styled_asset.content_type, "image/webp");
-        assert_ne!(base_asset.cache_key, styled_asset.cache_key);
-        assert_ne!(base_asset.object_key, styled_asset.object_key);
-        assert!(
-            styled_asset
-                .object_key
-                .contains("/glasses/gold/happy/circle/")
+        assert_eq!(styled_asset.metadata().media_type(), "image/webp");
+        assert_ne!(
+            base_asset.metadata().semantic_key(),
+            styled_asset.metadata().semantic_key()
         );
+        assert_ne!(base_asset.bytes(), styled_asset.bytes());
+    }
+
+    #[test]
+    fn build_avatar_asset_normalizes_conflicting_layers() {
+        let mut request = test_avatar_request(AvatarRequestFormat::Webp);
+        request.kind = AvatarKind::Wizard;
+        request.background = AvatarBackground::Starry;
+        request.accessory = Some(AvatarAccessory::Glasses);
+        request.expression = AvatarExpression::Cool;
+
+        let asset = build_avatar_asset(&request)
+            .expect("the demo should normalize conflicting explicit layers");
+
+        assert_eq!(asset.metadata().media_type(), "image/webp");
+        assert!(asset.bytes().starts_with(b"RIFF"));
     }
 
     #[test]
     fn build_avatar_asset_normalizes_unsupported_accessory_layers() {
         let mut unsupported = test_avatar_request(AvatarRequestFormat::Webp);
         unsupported.kind = AvatarKind::CoffeeCup;
-        unsupported.accessory = AvatarAccessory::Glasses;
+        unsupported.accessory = Some(AvatarAccessory::Glasses);
         unsupported.color = AvatarColor::Gold;
         unsupported.expression = AvatarExpression::Happy;
         unsupported.shape = AvatarShape::Circle;
@@ -7046,13 +6221,11 @@ mod tests {
         let normalized_asset =
             build_avatar_asset(&normalized).expect("normalized style avatar should render");
 
-        assert_eq!(unsupported_asset.cache_key, normalized_asset.cache_key);
-        assert_eq!(unsupported_asset.object_key, normalized_asset.object_key);
-        assert!(
-            unsupported_asset
-                .object_key
-                .contains("/coffee-cup/themed/none/gold/default/circle/")
+        assert_eq!(
+            unsupported_asset.metadata().semantic_key(),
+            normalized_asset.metadata().semantic_key()
         );
+        assert_eq!(unsupported_asset.bytes(), normalized_asset.bytes());
     }
 
     #[test]
@@ -7101,7 +6274,7 @@ mod tests {
 
         let asset = build_avatar_asset(&request).expect("email-shaped identity should render");
 
-        assert_eq!(asset.content_type, "image/webp");
+        assert_eq!(asset.metadata().media_type(), "image/webp");
     }
 
     #[test]
@@ -7115,24 +6288,7 @@ mod tests {
 
             let asset = build_avatar_asset(&request).expect("reported identity should render");
 
-            assert_eq!(asset.content_type, "image/webp");
+            assert_eq!(asset.metadata().media_type(), "image/webp");
         }
-    }
-
-    #[test]
-    fn object_key_uses_full_sha256_digest() {
-        let request = test_avatar_request(AvatarRequestFormat::Webp);
-        let asset = build_avatar_asset(&request).expect("avatar should render");
-        let filename = asset
-            .object_key
-            .rsplit('/')
-            .next()
-            .expect("object key filename");
-        let digest = filename
-            .strip_suffix(".webp")
-            .expect("webp object key suffix");
-
-        assert_eq!(digest.len(), 64);
-        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
 }

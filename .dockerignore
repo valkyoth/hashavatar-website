@@ -1,3 +1,6 @@
 target
 **/target
 .git
+deploy/tls/
+.env
+.env.*

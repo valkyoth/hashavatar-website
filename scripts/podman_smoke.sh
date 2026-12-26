@@ -63,18 +63,18 @@ if [ "${status:-}" != "200" ]; then
     exit 1
 fi
 
-grep -q '"status":"ok"' "$TMP_DIR/health.json"
-if grep -Eq '"(service|s3_enabled|style_version)"' "$TMP_DIR/health.json"; then
+if [ "$(cat "$TMP_DIR/health.json")" != '{"status":"ok"}' ]; then
     echo "podman smoke failed: healthz exposed deployment details" >&2
     cat "$TMP_DIR/health.json" >&2
     exit 1
 fi
 
 curl -sSf -D "$TMP_DIR/webp.headers" \
-    "http://127.0.0.1:$port/v1/avatar?id=cat@hashavatar.app&algorithm=sha512&kind=cat&background=themed&accessory=glasses&color=gold&expression=happy&shape=circle&format=webp&size=256" \
+    "http://127.0.0.1:$port/v1/avatar.webp?id=cat@hashavatar.app&algorithm=sha512&kind=cat&background=themed&accessory=glasses&color=gold&expression=happy&shape=circle&format=webp&size=256" \
     -o "$TMP_DIR/avatar.webp"
 grep -q '^RIFF' "$TMP_DIR/avatar.webp"
 grep -qi '^content-type: image/webp' "$TMP_DIR/webp.headers"
+grep -qi '^cloudflare-cdn-cache-control: public, max-age=31536000' "$TMP_DIR/webp.headers"
 grep -qi '^x-content-type-options: nosniff' "$TMP_DIR/webp.headers"
 
 curl -sSf -D "$TMP_DIR/og.headers" \

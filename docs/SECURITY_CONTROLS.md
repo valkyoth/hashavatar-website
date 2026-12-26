@@ -12,15 +12,15 @@ local test and release gates.
 | Verbose internal errors | Internal errors are logged with `tracing`; clients receive a generic static 500 body. |
 | Browser-side content confusion | Responses receive CSP, `Strict-Transport-Security`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, and `Cross-Origin-Resource-Policy`; HTML responses also receive `Cross-Origin-Opener-Policy`. |
 | Operational intelligence disclosure | `/metrics` is loopback-only and returns `404` to non-local peers; `/healthz` remains public for load balancers and uptime checks but only returns liveness status. |
-| Object-storage metadata disclosure | Standard avatar responses do not expose presigned URLs or object keys in headers. `/v1/avatar/link` is the explicit JSON endpoint for signed-link metadata and returns a hashed cache key rather than the raw identity-bearing cache key. Direct avatar requests with `persist=true` use the same stricter storage rate limit as signed-link requests. |
-| S3 prefix escaping | Tenant and style-version namespaces are limited to ASCII letters, digits, hyphens, and underscores before object keys are built. |
-| Oversized avatar namespace or identity input | The service caps identities at 512 bytes and namespace components at 64 bytes before rendering. |
-| Oversized request bodies | Axum caps all request bodies at 4 KiB. Telemetry rate limiting runs in middleware before JSON body allocation and parsing, and the Fluxheim example applies the same ingress ceiling. |
+| Public image delivery | The app generates WebP images on demand without retaining a copy. The canonical and legacy image routes share one rate limit. URLs include the identifier and are public. |
+| Oversized avatar namespace or identity input | The service caps identities at 512 bytes and namespace components at 64 bytes before rendering. Namespace components allow only ASCII letters, digits, hyphens, and underscores. |
+| Oversized request bodies | Axum caps extracted bodies at 4 KiB. Telemetry rate limiting runs before JSON body extraction. Fluxheim caps forwarded requests at 4 KiB on the website route. Its 256 KiB server limit also governs upstream responses, with a 16 MiB aggregate request buffer budget. |
 | Reflected error content | Client-facing `400` responses use static validation messages for parser and renderer errors instead of forwarding raw library error strings. |
-| Cache identity collision | Cache keys and object keys include the active SHA-512 identity mode and output format. |
+| Incorrect cached responses | The ETag covers the encoded WebP bytes using SHA-256. Successful public images can be cached; errors and HTML use `no-store`. The [CDN cache key](../CLOUDFLARE.md) must include the complete query string. |
+| Browser clipboard access | Only the generator permits same-origin clipboard writes. Clipboard reads are disabled. Nonces are generated for HTML routes, and only nonced inline scripts and styles can run on those pages. |
 | PII in infrastructure logs | Email-shaped identities are accepted for compatibility; callers who want less personal data in URL logs should send opaque stable ids or one-way hashes. |
 | Vulnerable or incompatible dependencies | `cargo audit` and `cargo deny check` run in the standard check script and CI. |
-| Plaintext backend transport | Remote OTLP and custom S3 endpoints require HTTPS. HTTP is accepted only for loopback-local development endpoints, and the application enables explicit Rustls-backed clients for both integrations. |
+| Plaintext backend transport | The Rustls-backed telemetry exporter requires HTTPS for remote OTLP endpoints. Plain HTTP is accepted only for loopback. URLs with credentials or fragments are rejected. |
 | Mutable release inputs | GitHub actions, Docker base images, and the Fluxheim deployment image are pinned to reviewed commit SHAs and image digests. The runtime image does not install from a live package repository; its CA bundle comes from the pinned builder. Dependabot tracks Cargo, action, and Docker updates; image publishing emits SBOM and maximum provenance attestations. |
 
 ## Self-Testing
@@ -29,15 +29,22 @@ local test and release gates.
   documentation links, security invariants, clippy, tests, dependency policy,
   and RustSec advisories.
 - `scripts/smoke_local.sh` starts the service locally, checks `/healthz`,
-  renders WebP avatars, verifies security headers, rejects unsupported
+  renders WebP avatars, verifies cache revalidation and security headers, rejects unsupported
   algorithms/formats, and checks oversized namespace rejection.
+- The optional `scripts/smoke_browser.cjs` check exercises real browser
+  clipboard actions, downloads, cross-origin embedding, gallery updates,
+  language navigation, and the telemetry fields. See the [README](../README.md).
+- [`deploy/check-origin.sh`](../deploy/README.md#check) verifies complete
+  responses through the local TLS proxy rather than relying on liveness alone.
 - `scripts/generate-sbom.sh` emits SPDX and CycloneDX SBOMs under
   `target/release-evidence`.
 - `scripts/reproducible_build_check.sh` builds the release binary twice in
   separate target directories and compares the result.
-- `scripts/stable_release_gate.sh` runs the fast gate, local smoke, SBOM, and
-  reproducibility checks; optional Podman smoke can be enabled with
-  `HASHAVATAR_WEBSITE_GATE_PODMAN=1`.
+- `scripts/stable_release_gate.sh check` runs the fast gate, local smoke, SBOM,
+  and reproducibility checks. The `release` mode and image workflow additionally
+  require stable crates.io sources for the three renderer packages and matching
+  manifests. Enable the Wolfi test with `HASHAVATAR_WEBSITE_GATE_PODMAN=1`.
+  See the [release checklist](../CONTRIBUTING.md#releasing-the-website).
 
 ## Boundaries
 

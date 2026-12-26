@@ -14,7 +14,7 @@ selector_label = "ژبه"
 [hero]
 eyebrow = "hashavatar.app"
 title = "په څو ثانیو کې Public Avatar جوړ کړه"
-description = "Opaque user id، stable username یا one-way hash په deterministic avatar URL بدل کړه. Style، background او size وټاکه، بیا WebP URL copy کړه، نتیجه download کړه یا signed object-storage link جوړ کړه."
+description = "بڼه وټاکئ، بیا عامه لینک کاپي کړئ یا د WebP انځور ډاونلوډ کړئ. یو شان پېژند او امستنې یو شان اوتار جوړوي."
 privacy_tip = "د محرمیت سپارښتنه: email-shaped identifiers د اسانتیا لپاره منل کېږي، خو که غواړې په URL logs کې personal data لږ ښکاره شي، stable internal id یا one-way hash ښه دی."
 
 [form]
@@ -29,21 +29,15 @@ expression = "Expression"
 shape = "Shape"
 size = "Size"
 copy_url = "Copy URL"
-copy_signed_link = "Copy Signed Link"
 download = "Download"
 open_raw = "Raw پرانیزه"
 copied = "کاپي شو"
 copy_failed = "Copy ناکام شو"
 direct_url = "Direct URL"
-signed_storage_link = "Signed Storage Link"
 machine_readable_api = "Machine-Readable API"
-signed_unavailable = "د signed links لپاره په server کې S3 configuration enable کړه."
-signed_unavailable_runtime = "تر څو S3 په server کې configured نه وي، signed storage links نه شته."
 
 [preview]
 api = "API"
-storage = "Storage"
-storage_text = "optional S3 persistence د presigned links له لارې"
 cache = "Cache"
 cache_text = "د Cloudflare لپاره مناسب long cache headers"
 tip = "سپارښتنه"
@@ -54,7 +48,11 @@ preset_suffix = "بېلګه"
 [footer]
 copy = "hashavatar.app یو deterministic avatar API او demo service دی، چې د open-source hashavatar Rust crate سره جوړ شوی."
 
+[pages.terms]
+acceptable_use_text = "پر خدمت ډېر بار مه اچوئ، د غوښتنو له محدودیتونو او د کېش له اصولو مه تېرېږئ او خدمت د زیانمن ترافیک یا ناقانونه فعالیت لپاره مه کاروئ."
+
 [pages.privacy]
+logging_text = "اپ جوړ شوي اوتارونه نه ساتي. براوزرونه او د Cloudflare په څېر CDN عامه انځورونه لنډمهاله ساتلی شي. د لاسرسي په ثبتونو کې ستاسو د پېژند په ګډون ټول URL راتلی شي."
 translations = "د ژباړې یادونه"
 translations_text = "د website ژباړې AI-assisted او best effort دي. که داسې wording ووینې چې ښه کېدای شي، په GitHub کې contributions هرکلی کېږي."
 translations_link = "ژباړې ښه کړه"

@@ -45,8 +45,6 @@ grep -q 'DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES)' src/main.rs \
     || fail "request body limit is missing"
 grep -q 'async fn telemetry_gate' src/main.rs \
     || fail "pre-extraction telemetry rate limit is missing"
-grep -q 'default-https-client' Cargo.toml \
-    || fail "AWS HTTPS client feature is missing"
 grep -q 'reqwest-rustls' Cargo.toml \
     || fail "OTLP HTTPS client feature is missing"
 if ! awk '
@@ -101,8 +99,10 @@ grep -q 'internal_error_does_not_expose_details' src/main.rs \
     || fail "internal error disclosure regression test is missing"
 grep -q 'build_avatar_asset_rejects_oversized_namespace' src/main.rs \
     || fail "hashavatar namespace validation regression test is missing"
-grep -q 'object_key_uses_full_sha256_digest' src/main.rs \
-    || fail "full object-key digest regression test is missing"
+grep -q 'public_avatar_aliases_share_one_rate_limit' src/main.rs \
+    || fail "shared avatar rate limit regression test is missing"
+grep -q 'retired_routes_and_invalid_images_are_not_cached_or_rendered' src/main.rs \
+    || fail "non-cacheable error regression test is missing"
 grep -q 'content_security_policy_uses_nonce_without_unsafe_inline' src/main.rs \
     || fail "CSP nonce regression test is missing"
 grep -q 'render_json_ld_escapes_script_end_tags' src/main.rs \
@@ -119,8 +119,8 @@ grep -q 'telemetry_rate_limit_runs_before_json_extraction' src/main.rs \
     || fail "pre-extraction telemetry rate-limit regression test is missing"
 grep -q 'request_bodies_are_limited_to_four_kibibytes' src/main.rs \
     || fail "request body limit regression test is missing"
-grep -q 's3_endpoint_requires_https_except_loopback' src/main.rs \
-    || fail "S3 endpoint transport regression test is missing"
+grep -q 'otlp_endpoint_requires_https_except_local_collectors' src/main.rs \
+    || fail "OTLP endpoint transport regression test is missing"
 
 if [ -e .github/workflows/codeql.yml ] || [ -e .github/codeql/codeql-config.yml ]; then
     fail "CodeQL default setup is enabled in GitHub; remove repo-level advanced CodeQL configuration"

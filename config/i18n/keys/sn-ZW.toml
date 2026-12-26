@@ -14,7 +14,7 @@ selector_label = "Mutauro"
 [hero]
 eyebrow = "hashavatar.app"
 title = "Gadzira Public Avatar Mumasekondi Mashoma"
-description = "Shandura opaque user id, stable username kana one-way hash ive deterministic avatar URL. Sarudza style, background ne size, wozoti copy WebP URL, download mhedzisiro kana kugadzira signed object-storage link."
+description = "Sarudza maitiro, wokopa chinongedzo cheruzhinji kana kudhaunirodha mufananidzo weWebP. ID nemasetingi zvakafanana zvinopa avatar yakafanana."
 privacy_tip = "Zano rekuvanzika: email-shaped identifiers dzinogamuchirwa kuti zvive nyore, asi stable internal id kana one-way hash zviri nani kana uchida kuti personal data isanyanye kuoneka mu URL logs."
 
 [form]
@@ -29,21 +29,15 @@ expression = "Expression"
 shape = "Shape"
 size = "Size"
 copy_url = "Copy URL"
-copy_signed_link = "Copy Signed Link"
 download = "Download"
 open_raw = "Vhura Raw"
 copied = "Yakopwa"
 copy_failed = "Copy yakundikana"
 direct_url = "Direct URL"
-signed_storage_link = "Signed Storage Link"
 machine_readable_api = "Machine-Readable API"
-signed_unavailable = "Enable S3 configuration pa server kuti ushandise signed links."
-signed_unavailable_runtime = "Signed storage links hadziwanikwe kusvikira S3 configured pa server."
 
 [preview]
 api = "API"
-storage = "Storage"
-storage_text = "optional S3 persistence ne presigned links"
 cache = "Cache"
 cache_text = "long cache headers dzakakodzera Cloudflare"
 tip = "Zano"
@@ -54,7 +48,11 @@ preset_suffix = "muenzaniso"
 [footer]
 copy = "hashavatar.app i deterministic avatar API ne demo service yakavakwa ne open-source hashavatar Rust crate."
 
+[pages.terms]
+acceptable_use_text = "Usaremedza sevhisi, usanzvenga miganhu yezvikumbiro kana mitemo yecache uye usashandise sevhisi kukuvadza kana kuita zvisiri pamutemo."
+
 [pages.privacy]
+logging_text = "App haichengeti maavatar ainogadzira. Mabhurawuza nemaCDN akaita seCloudflare anogona kuchengeta mifananidzo yeruzhinji kwechinguvana. Marekodhi ekupinda anogona kuva neURL yose iine ID yako."
 translations = "Chiziviso cheshanduro"
 translations_text = "Shanduro dze website dzakabatsirwa neAI uye dzakaitwa ne best effort. Kana ukaona wording inofanira kuvandudzwa, contributions paGitHub dzinogamuchirwa."
 translations_link = "Vandudza shanduro"

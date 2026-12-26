@@ -14,7 +14,7 @@ selector_label = "ቋንቋ"
 [hero]
 eyebrow = "hashavatar.app"
 title = "ኣብ ጥቂት ካልኢት Public Avatar ፍጠር"
-description = "Opaque user id, stable username ወይ one-way hash ናብ deterministic avatar URL ቀይር። Style, background እና size ምረጽ፣ ድሕሪኡ WebP URL copy ግበር፣ ውጽኢቱ download ግበር ወይ signed object-storage link ፍጠር።"
+description = "ቅዲ ምረጽ፣ ድሕሪኡ ነቲ ህዝባዊ መላግቦ ቅዳሕ ወይ ነቲ ስእሊ WebP ኣውርድ። ሓደ ዓይነት መለለዪን ቅጥዕታትን ሓደ ዓይነት ኣቫታር ይህቡ።"
 privacy_tip = "ምኽሪ ብሕታዊነት፦ email-shaped identifiers ንቀሊልነት ይቕበሉ፣ ግን ኣብ URL logs personal data ክቕንስ እንተደሊኻ stable internal id ወይ one-way hash ይሓይሽ።"
 
 [form]
@@ -29,21 +29,15 @@ expression = "Expression"
 shape = "Shape"
 size = "Size"
 copy_url = "Copy URL"
-copy_signed_link = "Copy Signed Link"
 download = "Download"
 open_raw = "Raw ክፈት"
 copied = "ተቐዲሑ"
 copy_failed = "Copy ኣይተዓወተን"
 direct_url = "Direct URL"
-signed_storage_link = "Signed Storage Link"
 machine_readable_api = "Machine-Readable API"
-signed_unavailable = "signed links ንምጥቃም ኣብ server S3 configuration enable ግበር።"
-signed_unavailable_runtime = "S3 ኣብ server configured ክሳብ ዘይኮነ signed storage links ኣይርከብን።"
 
 [preview]
 api = "API"
-storage = "Storage"
-storage_text = "optional S3 persistence ብ presigned links"
 cache = "Cache"
 cache_text = "long cache headers ን Cloudflare ዝምችእ"
 tip = "ምኽሪ"
@@ -54,7 +48,11 @@ preset_suffix = "ኣብነት"
 [footer]
 copy = "hashavatar.app deterministic avatar API እና demo service እዩ፣ ብ open-source hashavatar Rust crate ዝተሃንጸ።"
 
+[pages.terms]
+acceptable_use_text = "ነቲ ኣገልግሎት ልዕሊ ዓቕሙ ኣይተሰክሞ፣ ደረት ሕቶታትን ሕግታት ካሽን ኣይትሕለፍ፣ ንጎዳኢ ወይ ዘይሕጋዊ ንጥፈት ኣይትጠቀመሉ።"
+
 [pages.privacy]
+logging_text = "እቲ መተግበሪ ዝተፈጥሩ ኣቫታራት ኣየቐምጥን። መርበብ መዳህሰሲታትን ከም Cloudflare ዝኣመሰሉ CDNን ህዝባዊ ስእልታት ንግዜኡ ከቐምጡ ይኽእሉ። መዝገብ መእተዊ ምስ መለለዪኻ ምሉእ URL ክሕዝ ይኽእል።"
 translations = "መዘኻኸሪ ትርጉም"
 translations_text = "ትርጉማት website ብ AI-assisted እና best effort ተዳልዮም። ክመሓየሽ ዝግባእ wording እንተርኢኻ፣ contributions ኣብ GitHub ብደስታ ይቕበል።"
 translations_link = "ትርጉማት ኣመሓይሽ"

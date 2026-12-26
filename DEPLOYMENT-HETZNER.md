@@ -1,6 +1,9 @@
 # Hetzner Deployment With Podman Compose And Fluxheim
 
 This setup is intended for a single Hetzner server using Podman and Fluxheim.
+Use a 2.0.0 website checkout with a published renderer. The standalone build
+does not include a local `../hashavatar` trial. For existing 1.3 sites, review
+[the artwork and storage migration](VERSIONING.md) first.
 
 ## What You Get
 
@@ -21,15 +24,19 @@ Recommended on the server:
 
 ```text
 /srv/hashavatar-app/
-  public-website/
+  hashavatar-website/
     deploy/
       fluxheim.toml
+      podman-compose.yml
       tls/
         hashavatar.app/
           fullchain.pem
           privkey.pem
     Dockerfile
     Cargo.toml
+    Cargo.lock
+    rust-toolchain.toml
+    config/
     src/
 ```
 
@@ -56,30 +63,34 @@ sudo chmod 0600 deploy/tls/hashavatar.app/privkey.pem
 
 ## Start The Stack
 
-From inside `public-website`:
+From the root of the complete `hashavatar-website` checkout:
 
 ```bash
-cd deploy
-podman-compose up -d --build
+podman-compose -f deploy/podman-compose.yml up -d --build
 ```
 
 ## Update The Service
 
-After pulling new code:
+After choosing the new release, rebuild from the repository root:
 
 ```bash
-cd deploy
-podman-compose up -d --build
+podman-compose -f deploy/podman-compose.yml up -d --build
 ```
+
+Run [`deploy/check-origin.sh`](deploy/README.md#check) on the server before
+sending traffic. Use the updated Fluxheim configuration with the `4KiB`
+limit on the website route, not on all upstream responses.
 
 ## Notes
 
 - Fluxheim listens publicly on `80` and `443`
-- the Compose example pins the Fluxheim `1.7.12` Wolfi image by digest
+- the Compose example pins the Fluxheim `1.8.3` Wolfi image by digest
 - the Rust app stays internal on port `8080`
 - both containers have CPU, memory, PID, and file-descriptor ceilings
 - `HASHAVATAR_TRUSTED_PROXIES` is set to the private Compose network so the app
   only honors forwarded client IP headers from Fluxheim
 - if Cloudflare is in front, keep DNS proxied and apply the cache rules from [`CLOUDFLARE.md`](./CLOUDFLARE.md)
-- the avatar endpoints are deterministic, so they are safe to cache hard at the edge
-- do not add a public Fluxheim route for the loopback-only `/metrics` endpoint
+- keep the complete query string in the cache key and respect the origin TTLs
+- verify a repeated public WebP request returns `CF-Cache-Status: HIT`; no
+  persistent image volume is needed
+- do not expose the loopback-only `/metrics` endpoint via a public proxy

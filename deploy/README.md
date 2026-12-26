@@ -1,12 +1,17 @@
 # Deploying With Fluxheim
 
-This folder contains a small Podman Compose deployment for `hashavatar.app`.
+This folder contains a Podman Compose deployment for `hashavatar.app` 2.0.0.
+Build from a checkout using the published renderer. From the repository root,
+`scripts/validate-release-metadata.sh release` checks this before deployment.
+Local beta checkouts need a sibling directory, which the standalone build
+does not copy. Use the [local quick start](../README.md#quick-start) instead.
+
 It runs two containers on one private network:
 
 - `hashavatar`: builds this repository with the Wolfi runtime image from
   `../Dockerfile` and listens internally on port `8080`.
 - `fluxheim`: runs the digest-pinned
-  `ghcr.io/valkyoth/fluxheim:v1.7.12-wolfi` image, publishes ports
+  `ghcr.io/valkyoth/fluxheim:v1.8.3-wolfi` image, publishes ports
   `80` and `443`, terminates TLS, redirects HTTP to HTTPS, redirects
   `www.hashavatar.app` to `hashavatar.app`, and proxies traffic to
   `hashavatar:8080`.
@@ -17,9 +22,9 @@ that subnet so the app only honors `X-Forwarded-For` style headers from the
 Fluxheim network. Do not expose the app container port directly to the internet.
 Keep this trusted-proxy range aligned with the private proxy network; widening it
 can let untrusted peers inflate rate-limit key cardinality.
-Do not add a Fluxheim route for `/metrics`: the application also checks for a
-loopback peer, but a same-host reverse proxy connects from loopback and would
-make metrics public if explicitly forwarded.
+The application returns 404 for `/metrics` from the separate proxy container.
+If you change to a same-host proxy on loopback, explicitly block `/metrics`
+at the gateway.
 
 The app container is hardened for the expected runtime shape: read-only root
 filesystem, no new privileges, all Linux capabilities dropped, a small `/tmp`
@@ -31,8 +36,19 @@ The deployment image, build image, runtime image, and GitHub actions are pinned
 to immutable revisions. The Wolfi runtime does not download packages during the
 build; its CA bundle is copied from the pinned Rust builder.
 
-Both Fluxheim and Axum reject request bodies larger than `4KiB`; the public API
-uses request bodies only for small, bounded telemetry events.
+The website route rejects bodies larger than `4KiB` before forwarding, and
+Axum applies the same limit to telemetry. Fluxheim 1.8.3 also uses the
+**server-wide** body ceiling for upstream responses. Keep it at `256KiB`,
+with a `16MiB` aggregate request buffer budget. A server-wide `4KiB` limit
+returns 502 for normal pages and larger images even when health checks pass.
+
+## Image Caching
+
+The app renders public images on demand. No database, S3 credentials, GPU or
+image volume is required. The Fluxheim cache is off in this example. For Cloudflare, follow
+the [cache setup and verification guide](../CLOUDFLARE.md). Keep the entire
+query string in the cache key and keep HTML and errors out of shared caches.
+Use non-sensitive identifiers because image URLs may be cached or logged.
 
 ## Optional OpenTelemetry
 
@@ -49,11 +65,13 @@ The app records aggregate request, page-view, visible-time, click, and avatar
 generation metrics. Labels are bounded to routes, sections, click categories,
 and avatar style choices; identities, tenant names, URLs, referrers, user
 agents, and IP addresses are not sent as metric attributes by the application.
+Images served by the CDN do not increment the origin render counter.
 
 ## Files
 
 - `podman-compose.yml`: starts the app and Fluxheim gateway.
 - `fluxheim.toml`: Fluxheim listener, TLS, redirect, and proxy config.
+- `check-origin.sh`: checks full responses through the local HTTPS listener.
 - `tls/`: create this locally for the certificate files. It is intentionally
   not committed.
 
@@ -98,13 +116,20 @@ podman compose -f podman-compose.yml up -d --build
 podman compose -f deploy/podman-compose.yml ps
 podman logs hashavatar-fluxheim
 podman logs hashavatar-app
-curl -k -H 'Host: hashavatar.app' https://127.0.0.1/healthz
+deploy/check-origin.sh
 ```
+
+Run [the check](check-origin.sh) from the repository root on the server.
+It connects directly to Fluxheim on loopback with the `hashavatar.app` TLS
+hostname. It expects HTTP 200 and the right content type for health, the
+homepage, OpenAPI, the social preview and a 1024 px avatar. For an origin-only
+CA, set `CURL_CA_BUNDLE=/path/to/origin-ca.pem`. Pass the local HTTPS port as
+an argument when it is not 443. This does not test the CDN.
 
 ## Update
 
-Pull the new repository version, then rebuild the app container and restart the
-gateway stack:
+Before upgrading from 1.3, read the [migration guide](../VERSIONING.md).
+Select the new website release, then rebuild and restart the gateway stack:
 
 ```bash
 podman compose -f deploy/podman-compose.yml up -d --build

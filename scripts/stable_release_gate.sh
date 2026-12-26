@@ -13,7 +13,7 @@ case "$mode" in
 esac
 
 echo "stable release gate: fast checks"
-scripts/checks.sh
+scripts/checks.sh "$mode"
 
 echo "stable release gate: local runtime smoke"
 scripts/smoke_local.sh

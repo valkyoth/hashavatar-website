@@ -2,8 +2,10 @@
 
 ## Supported Versions
 
-Security fixes are provided for the latest published `1.3.x` release.
-Older release lines are unsupported unless explicitly listed here.
+Security fixes target the latest published website release. The
+[`release/1.3` branch](https://github.com/valkyoth/hashavatar-website/tree/release/1.3)
+is retained for 1.3.x security fixes during the transition to 2.0.0.
+Local renderer trials are not production releases. Older lines are unsupported.
 
 ## Reporting a Vulnerability
 
@@ -22,7 +24,9 @@ Relevant security issues include:
 - vulnerable dependency paths
 - license or provenance concerns that affect safe redistribution
 
-Please include reproduction steps, affected versions, and any known mitigations.
+Include the website version from `/docs/openapi.json`, renderer version from
+`Cargo.lock` if known, reproduction steps and any known mitigations.
+Use a synthetic public ID in examples rather than personal data or private URLs.
 
 ## Security Checks
 
@@ -32,4 +36,4 @@ local runtime smoke test, SBOM generation, and reproducible release build
 checks. GitHub CodeQL default setup is enabled in repository security settings;
 do not add a repo-level CodeQL workflow unless default setup is disabled first.
 
-See `docs/SECURITY_CONTROLS.md` for the service-specific control map.
+See [Security Controls](docs/SECURITY_CONTROLS.md) for the service-specific control map.

@@ -5,7 +5,7 @@ echo "checks: formatting"
 cargo fmt --all --check
 
 echo "checks: release metadata"
-scripts/validate-release-metadata.sh
+scripts/validate-release-metadata.sh "${1:-check}"
 
 echo "checks: documentation links"
 perl scripts/check-doc-links.pl
@@ -14,13 +14,13 @@ echo "checks: security invariants"
 scripts/validate-security-invariants.sh
 
 echo "checks: cargo check"
-cargo check
+cargo check --locked
 
 echo "checks: clippy"
-cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 
 echo "checks: tests"
-cargo test
+cargo test --locked
 
 echo "checks: dependency policy"
 cargo deny check

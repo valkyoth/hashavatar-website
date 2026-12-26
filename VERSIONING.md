@@ -2,7 +2,28 @@
 
 `hashavatar-website` is the deployable demo application for `hashavatar`. Its
 Cargo package is private (`publish = false`); version tags describe website and
-container releases, not crates.io releases.
+container releases, not crates.io releases. The version in
+`/docs/openapi.json` is the website version. A local trial may use a
+pre-release renderer while preparing the next website release.
+
+## Migrating From 1.3 to 2.0.0
+
+1. Keep a copy of any image that must not change. The new renderer has
+   different pixels. For a gradual rollout keep the
+   [1.3 maintenance branch](https://github.com/valkyoth/hashavatar-website/tree/release/1.3)
+   available on a separate origin.
+2. Replace signed storage links with public WebP URLs or self-host the
+   downloaded files. The website has no private image mode. The former
+   `/v1/avatar/link` route is gone, and `persist=true` or `redirect=true` on
+   query requests returns 400. Remove the old `HASHAVATAR_S3_*` environment
+   variables. Existing stored objects remain under your control.
+3. Generate new links with `/v1/avatar.webp`. Include the ID, tenant, style
+   version and options. Check representative images before switching traffic.
+   The older `/v1/avatar` and path-style routes now render **2.0** artwork.
+   The `v1` URL prefix identifies the HTTP interface, not the renderer.
+4. Preserve the full query string at the edge. For URLs shared with 1.3,
+   purge stale CDN entries or use new URLs. Browser caches may still hold
+   previous responses. See [Cloudflare setup](CLOUDFLARE.md).
 
 ## Stable Rendering Contract
 
@@ -23,6 +44,14 @@ Within a major release line, the project aims to keep avatar output stable for t
 
 That means an application can cache and embed avatar URLs without expecting silent visual churn during normal minor and patch upgrades.
 
+The website's `v2-alpha5` default is part of the identity input. It tracks
+the renderer's `hashavatar/render/v2-alpha5` artwork contract and must not
+be renamed for a package release. When rendering the same image in your own
+code, explicitly pass the website's tenant and style version to the crate.
+
+Visual stability is not a guarantee of byte-identical encoding across codec
+updates. The ETag always identifies the actual WebP bytes returned.
+
 ## When Output May Change
 
 Visual output may change when:
@@ -35,13 +64,15 @@ Visual output may change when:
 ## Recommended Production Strategy
 
 - treat `tenant` as your product or environment namespace
-- treat `style_version` as your avatar rollout version, for example `v2`
+- pass `style_version=v2-alpha5` for the demo look, or choose your own
+  namespace for an intentional visual rollout
 - keep `algorithm=sha512` and `format=webp`; the public API rejects other modes
 - email-shaped identifiers are accepted, but stable internal ids or one-way
   hashes are preferred when you want less personal data in URL logs
 
 ## Regression Protection
 
-The repository tests renderer output, request normalization, and cache-key
-components. The release gates also exercise the published renderer through the
-local service and Wolfi container.
+The repository tests renderer output, request normalization, equivalent image
+routes, documentation defaults and HTTP revalidation. Follow the
+[release checklist](CONTRIBUTING.md#releasing-the-website) before publishing
+an image or tagging a website release.

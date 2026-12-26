@@ -6,6 +6,7 @@ target/
 .env.*
 
 podman-data/
+deploy/tls/
 
 # Editor and OS noise
 .DS_Store

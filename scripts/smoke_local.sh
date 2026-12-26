@@ -27,6 +27,15 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+cd "$ROOT_DIR"
+if [ "$BUILD_RELEASE" = "1" ]; then
+    cargo build --locked --quiet --release
+    profile=release
+else
+    cargo build --locked --quiet
+    profile=debug
+fi
+
 port=$(python3 - <<'PY'
 import socket
 
@@ -39,30 +48,8 @@ finally:
 PY
 )
 
-if [ "$BUILD_RELEASE" = "1" ]; then
-    cargo build --quiet --release
-    PORT="$port" \
-        PUBLIC_WEBSITE_HOST=127.0.0.1 \
-        HASHAVATAR_S3_BUCKET=smoke-test \
-        HASHAVATAR_S3_REGION=us-east-1 \
-        HASHAVATAR_S3_ENDPOINT=http://127.0.0.1:9 \
-        HASHAVATAR_S3_PATH_STYLE=true \
-        AWS_ACCESS_KEY_ID=smoke-test \
-        AWS_SECRET_ACCESS_KEY=smoke-test \
-        AWS_EC2_METADATA_DISABLED=true \
-        "$ROOT_DIR/target/release/hashavatar-website" > "$TMP_DIR/server.log" 2>&1 &
-else
-    PORT="$port" \
-        PUBLIC_WEBSITE_HOST=127.0.0.1 \
-        HASHAVATAR_S3_BUCKET=smoke-test \
-        HASHAVATAR_S3_REGION=us-east-1 \
-        HASHAVATAR_S3_ENDPOINT=http://127.0.0.1:9 \
-        HASHAVATAR_S3_PATH_STYLE=true \
-        AWS_ACCESS_KEY_ID=smoke-test \
-        AWS_SECRET_ACCESS_KEY=smoke-test \
-        AWS_EC2_METADATA_DISABLED=true \
-        cargo run --quiet > "$TMP_DIR/server.log" 2>&1 &
-fi
+PORT="$port" PUBLIC_WEBSITE_HOST=127.0.0.1 HASHAVATAR_OTLP=disabled \
+    "${CARGO_TARGET_DIR:-$ROOT_DIR/target}/$profile/hashavatar-website" > "$TMP_DIR/server.log" 2>&1 &
 HASHAVATAR_WEBSITE_PID=$!
 
 attempt=0
@@ -80,15 +67,14 @@ if [ "${status:-}" != "200" ]; then
     exit 1
 fi
 
-grep -q '"status":"ok"' "$TMP_DIR/health.json"
-if grep -Eq '"(service|s3_enabled|style_version)"' "$TMP_DIR/health.json"; then
-    echo "local smoke failed: healthz exposed deployment details" >&2
-    cat "$TMP_DIR/health.json" >&2
+if [ "$(cat "$TMP_DIR/health.json")" != '{"status":"ok"}' ]; then
+    echo "local smoke failed: expected liveness only" >&2
     exit 1
 fi
 
-curl -sSf -D "$TMP_DIR/webp.headers" \
-    "http://127.0.0.1:$port/v1/avatar?id=cat@hashavatar.app&algorithm=sha512&kind=cat&background=themed&accessory=glasses&color=gold&expression=happy&shape=circle&format=webp&size=256" \
+base="http://127.0.0.1:$port"
+query='id=cat@hashavatar.app&algorithm=sha512&kind=cat&background=themed&accessory=glasses&color=gold&expression=happy&shape=circle&format=webp&size=256'
+curl -sSf -D "$TMP_DIR/webp.headers" "$base/v1/avatar.webp?$query" \
     -o "$TMP_DIR/avatar.webp"
 grep -q '^RIFF' "$TMP_DIR/avatar.webp"
 grep -qi '^content-type: image/webp' "$TMP_DIR/webp.headers"
@@ -97,6 +83,21 @@ grep -qi '^x-frame-options: DENY' "$TMP_DIR/webp.headers"
 grep -qi '^referrer-policy: no-referrer' "$TMP_DIR/webp.headers"
 grep -qi '^cross-origin-resource-policy: cross-origin' "$TMP_DIR/webp.headers"
 grep -qi '^content-security-policy:' "$TMP_DIR/webp.headers"
+grep -qi '^cache-control: public, max-age=86400' "$TMP_DIR/webp.headers"
+grep -qi '^cloudflare-cdn-cache-control: public, max-age=31536000' "$TMP_DIR/webp.headers"
+etag=$(awk 'tolower($1) == "etag:" {sub(/\r$/, "", $2); print $2}' "$TMP_DIR/webp.headers")
+test -n "$etag"
+test "$(curl -sS -H "If-None-Match: $etag" -o /dev/null -w '%{http_code}' "$base/v1/avatar.webp?$query")" = 304
+test "$(curl -sSI -H "If-None-Match: $etag" -o "$TMP_DIR/head.headers" -w '%{http_code}' "$base/v1/avatar.webp?$query")" = 304
+if grep -qi '^content-length:' "$TMP_DIR/head.headers"; then
+    length=$(wc -c < "$TMP_DIR/avatar.webp" | tr -d ' ')
+    grep -qi "^content-length: $length[[:space:]]*$" "$TMP_DIR/head.headers"
+fi
+curl -sSf "$base/v1/avatar?$query" -o "$TMP_DIR/legacy.webp"
+cmp "$TMP_DIR/avatar.webp" "$TMP_DIR/legacy.webp"
+curl -sSf "$base/avatar/cat/example/webp" -o "$TMP_DIR/path.webp"
+grep -q '^RIFF' "$TMP_DIR/path.webp"
+test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/v1/avatar/link")" = 404
 
 curl -sSf -D "$TMP_DIR/og.headers" \
     "http://127.0.0.1:$port/og.png?id=cat@hashavatar.app&kind=cat" \

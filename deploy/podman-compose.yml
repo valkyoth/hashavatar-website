@@ -33,7 +33,7 @@ services:
       - hashavatar
 
   fluxheim:
-    image: ghcr.io/valkyoth/fluxheim:v1.7.12-wolfi@sha256:453e4eb0d658c60e35fa4f8257bd1435547fb5fbec9cc32896ea7614f7711d50
+    image: ghcr.io/valkyoth/fluxheim:v1.8.3-wolfi@sha256:dc39d0ed7698b51324fa248cae2c37ed3008556998ec4f500c2802ef926de729
     container_name: hashavatar-fluxheim
     restart: unless-stopped
     cpus: 2.0
