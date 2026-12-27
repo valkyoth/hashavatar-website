@@ -4,9 +4,9 @@ Thanks for helping improve `hashavatar-website`.
 
 ## Development
 
-Use the Rust version in [rust-toolchain.toml](rust-toolchain.toml). The
-[quick start](README.md#quick-start) explains the sibling checkout for local
-renderer trials. Install the versions of `cargo-deny`, `cargo-audit` and
+Follow the [quick start](README.md#quick-start) with the Rust version in
+[rust-toolchain.toml](rust-toolchain.toml). Install the versions of
+`cargo-deny`, `cargo-audit` and
 `cargo-sbom` listed in [CI](.github/workflows/ci.yml).
 
 ```bash
@@ -31,20 +31,18 @@ contract changes in the release notes.
 ## Releasing the Website
 
 This repository is an application. Never publish it to crates.io. The website
-package version and the renderer dependency are separate: for the 2.0.0
-trial, the website uses the local `hashavatar 2.0.0-beta.1` checkout. Run
-`scripts/stable_release_gate.sh check` for local trials.
+package version and the renderer dependency are separate. Use
+`scripts/stable_release_gate.sh check` for development builds.
 
-Once the stable renderer is published:
-
-1. Replace the local `hashavatar` entry in both [Cargo.toml](Cargo.toml) and
-   [Cargo.toml.split-template](Cargo.toml.split-template) with the registry pin:
+1. Verify that [Cargo.toml](Cargo.toml) and
+   [Cargo.toml.split-template](Cargo.toml.split-template) match and use the
+   published renderer. For website 2.0.0 the pin is:
 
    ```toml
    hashavatar = { version = "=2.0.0", default-features = false, features = ["webp"] }
    ```
 
-2. Run `cargo check` to refresh the lockfile. Inspect the diff, including the
+2. When changing the pin, run `cargo check` to refresh the lockfile. Verify the
    registry sources and checksums for `hashavatar`, `hashavatar-core` and
    `hashavatar-formats`. Do not change the artwork namespace or URL paths.
 3. Run the production checks from a clean checkout without the sibling crate:
@@ -59,7 +57,7 @@ Once the stable renderer is published:
    include Chrome and Playwright. The release gate rejects local or
    prerelease renderer packages, and the Podman test runs the Wolfi image.
 4. Compare representative images, downloads, public URLs and cache responses
-   with the local trial. Complete the final security review on the registry
+   with the previous build. Complete the final security review on the registry
    build. Verify the [release notes](release-notes/RELEASE_NOTES_2.0.0.md)
    and wait for CI and CodeQL on the exact commit before signing a version tag.
 5. After tagging, verify the GHCR image, [origin](deploy/README.md#check)

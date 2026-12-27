@@ -1,10 +1,9 @@
 # Deploying With Fluxheim
 
 This folder contains a Podman Compose deployment for `hashavatar.app` 2.0.0.
-Build from a checkout using the published renderer. From the repository root,
-`scripts/validate-release-metadata.sh release` checks this before deployment.
-Local beta checkouts need a sibling directory, which the standalone build
-does not copy. Use the [local quick start](../README.md#quick-start) instead.
+The standalone build uses `hashavatar 2.0.0` from crates.io. Run
+`scripts/validate-release-metadata.sh release` from the repository root to
+verify the renderer sources and matching manifests before deployment.
 
 It runs two containers on one private network:
 

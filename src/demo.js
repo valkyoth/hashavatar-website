@@ -47,7 +47,8 @@
     const query = new URLSearchParams(endpoint.searchParams);
     query.set("id", useExampleIds ? option.dataset.identity : identity.value.trim());
     query.set("tenant", tenant.value.trim() || tenant.defaultValue);
-    query.set("style_version", version.value.trim() || version.defaultValue);
+    const styleVersion = version.value.trim();
+    if (styleVersion) query.set("style_version", styleVersion);
     for (const [field, value] of Object.entries(styleFor(option))) query.set(field, value);
     query.set("size", pixels);
     return endpoint.pathname + "?" + query;

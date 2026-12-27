@@ -83,8 +83,18 @@ test("generate, copy, download and embed a public avatar", { timeout: 45000 }, a
   assert.equal(images.filter(url => new URL(url).searchParams.get("size") === "256").length, 1);
   assert.equal(images.some(url => new URL(url).searchParams.has("ts")), false);
   assert.equal((await current()).pathname, "/v1/avatar.webp");
+  const initial = await current();
+  assert.equal(await page.inputValue("#style-version"), "");
+  assert.equal(await page.getAttribute("#style-version", "placeholder"), "Default");
+  assert.equal(initial.searchParams.has("style_version"), false);
   assert.equal(await page.locator("#copy-signed-button").count(), 0);
   assert.deepEqual(await page.evaluate(() => Promise.all(window.eventsSent)), []);
+
+  await page.fill("#style-version", "v2");
+  assert.equal((await current()).searchParams.get("style_version"), "v2");
+  await page.fill("#style-version", "");
+  assert.equal((await current()).href, initial.href);
+  assert.equal(await page.locator("#download-button").evaluate(el => el.href), initial.href);
 
   images.length = 0;
   await page.selectOption("#size", "512");

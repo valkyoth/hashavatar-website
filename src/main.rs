@@ -37,7 +37,7 @@ const SITE_URL: &str = "https://hashavatar.app";
 const REPOSITORY_URL: &str = "https://github.com/valkyoth/hashavatar-website";
 const CRATE_URL: &str = "https://crates.io/crates/hashavatar/";
 const DEFAULT_NAMESPACE_TENANT: &str = "public";
-// This namespace tracks the artwork contract, not the package version.
+// This is an identity input, not a release label. Preserve it for existing URLs.
 const DEFAULT_NAMESPACE_STYLE: &str = "v2-alpha5";
 const DEFAULT_HASH_ALGORITHM: &str = "sha512";
 const DEFAULT_SIZE: u32 = 256;
@@ -3401,7 +3401,6 @@ fn default_avatar_url() -> String {
         .extend_pairs([
             ("id", DEFAULT_ID),
             ("tenant", DEFAULT_NAMESPACE_TENANT),
-            ("style_version", DEFAULT_NAMESPACE_STYLE),
             ("algorithm", DEFAULT_HASH_ALGORITHM),
             ("kind", AvatarKind::Cat.as_str()),
             ("background", AvatarBackground::Themed.as_str()),
@@ -3731,7 +3730,7 @@ fn render_index_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) 
             </div>
             <div>
               <label for="style-version">{style_version_label}</label>
-              <input id="style-version" type="text" value="{style_version}" placeholder="{style_version}" aria-describedby="style-version-error" dir="ltr" spellcheck="false" autocapitalize="off" autocomplete="off" />
+              <input id="style-version" type="text" placeholder="{style_placeholder}" aria-describedby="style-version-error" dir="ltr" spellcheck="false" autocapitalize="off" autocomplete="off" />
               <small id="style-version-error" class="field-error" role="alert" dir="ltr" hidden>1&ndash;{MAX_NAMESPACE_COMPONENT_BYTES}: A&ndash;Z a&ndash;z 0&ndash;9 _ -</small>
             </div>
           </div>
@@ -3847,7 +3846,7 @@ fn render_index_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) 
 </html>"#,
         id = DEFAULT_ID,
         tenant = DEFAULT_NAMESPACE_TENANT,
-        style_version = DEFAULT_NAMESPACE_STYLE,
+        style_placeholder = i18n.t_attr("form.style_version_placeholder", "Default"),
         kind_options = kind_options_html(AvatarKind::Cat),
         background_options = background_options_html(AvatarBackground::Themed),
         accessory_options = accessory_options_html(DEFAULT_ACCESSORY),
@@ -3938,13 +3937,13 @@ fn render_help_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -
   <section class="card">
     <h2>{basic_url}</h2>
     <p>{basic_url_text}</p>
-    <pre><code>https://{site}{AVATAR_ENDPOINT}?id=demo-42&amp;kind=robot&amp;tenant={DEFAULT_NAMESPACE_TENANT}&amp;style_version={DEFAULT_NAMESPACE_STYLE}</code></pre>
+    <pre><code>https://{site}{AVATAR_ENDPOINT}?id=demo-42&amp;kind=robot&amp;tenant={DEFAULT_NAMESPACE_TENANT}</code></pre>
   </section>
   <section class="card">
     <h2>{path_style}</h2>
     <p>{path_style_text}</p>
     <pre><code>https://{site}/avatar/fox/fox%40hashavatar.app/webp</code></pre>
-    <p dir="ltr"><code>tenant={DEFAULT_NAMESPACE_TENANT}</code> · <code>style_version={DEFAULT_NAMESPACE_STYLE}</code> · {DEFAULT_SIZE} px</p>
+    <p dir="ltr"><code>tenant={DEFAULT_NAMESPACE_TENANT}</code> · {DEFAULT_SIZE} px</p>
   </section>
   <section class="card">
     <h2>{html_example}</h2>
@@ -3959,7 +3958,6 @@ fn render_help_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -
 avatarUrl.search = new URLSearchParams({{
   id: "demo-42",
   tenant: "{DEFAULT_NAMESPACE_TENANT}",
-  style_version: "{DEFAULT_NAMESPACE_STYLE}",
   kind: "robot",
   size: "{DEFAULT_SIZE}",
 }}).toString();</code></pre>
@@ -3990,7 +3988,7 @@ avatarUrl.search = new URLSearchParams({{
             path_style = i18n.t_attr("pages.help.path_style", "Path Style URL"),
             path_style_text = i18n.t_attr("pages.help.path_style_text", "Use the path form if you prefer cleaner embed URLs."),
             embed_url = escape_html_attribute(&format!(
-                "{SITE_URL}{AVATAR_ENDPOINT}?id=demo-42&amp;kind=monster&amp;style_version={DEFAULT_NAMESPACE_STYLE}&amp;shape=hexagon&amp;size={DEFAULT_SIZE}"
+                "{SITE_URL}{AVATAR_ENDPOINT}?id=demo-42&amp;kind=monster&amp;shape=hexagon&amp;size={DEFAULT_SIZE}"
             )),
             html_example = i18n.t_attr("pages.help.html_example", "HTML Example"),
             javascript_example = i18n.t_attr("pages.help.javascript_example", "JavaScript Example"),
@@ -4037,7 +4035,7 @@ fn render_docs_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -
   <section class="card">
     <h2>{namespace_support}</h2>
     <p>{namespace_text}</p>
-    <pre><code>GET https://{site}{AVATAR_ENDPOINT}?id=demo-42&amp;tenant=acme&amp;style_version={DEFAULT_NAMESPACE_STYLE}&amp;algorithm=sha512&amp;kind=wizard&amp;background=white&amp;accessory=hat&amp;color=deep-sea-blue&amp;expression=cool&amp;shape=squircle&amp;format=webp&amp;size={DEFAULT_SIZE}</code></pre>
+    <pre><code>GET https://{site}{AVATAR_ENDPOINT}?id=demo-42&amp;tenant=acme&amp;style_version=brand-1&amp;algorithm=sha512&amp;kind=wizard&amp;background=white&amp;accessory=hat&amp;color=deep-sea-blue&amp;expression=cool&amp;shape=squircle&amp;format=webp&amp;size={DEFAULT_SIZE}</code></pre>
   </section>
   <section class="card">
     <h2>{anonymous_ids}</h2>
@@ -5341,6 +5339,11 @@ mod tests {
             let language = i18n(locale);
             let page = render_index_html(&nonce, false, language);
             assert_eq!(page.matches(&url).count(), 3, "{}", locale.locale_id);
+            assert!(
+                !page.contains(DEFAULT_NAMESPACE_STYLE),
+                "{}",
+                locale.locale_id
+            );
             let notice = language.t("pages.privacy.logging_text", "");
             assert!(notice.contains("Cloudflare"), "{}", locale.locale_id);
             let policy = render_privacy_html(&nonce, false, language);
@@ -5426,6 +5429,7 @@ mod tests {
         let Query(query) = Query::<AvatarQuery>::try_from_uri(&uri).unwrap();
         assert_eq!(query.algorithm.as_deref(), Some("sha512"));
         assert_eq!(query.format.as_deref(), Some("webp"));
+        assert!(query.style_version.is_none());
         let request = AvatarRequest::from_query(query).unwrap();
         assert_eq!(request.identity, DEFAULT_ID);
         assert_eq!(request.kind, AvatarKind::Cat);
@@ -5445,9 +5449,11 @@ mod tests {
             .unwrap()
             .join(&default_avatar_url())
             .unwrap();
-        let defaults = demo
+        let mut defaults = demo
             .query_pairs()
             .collect::<std::collections::BTreeMap<_, _>>();
+        // The form leaves the optional style blank; OpenAPI describes its effective value.
+        defaults.insert("style_version".into(), DEFAULT_NAMESPACE_STYLE.into());
         let mut count = 0;
         for param in parameters.iter().filter(|p| p["in"] == "query") {
             let name = param["name"].as_str().unwrap();
@@ -5474,8 +5480,10 @@ mod tests {
         for locale in locales() {
             let help = render_help_html(&nonce, false, i18n(locale));
             assert!(help.contains(&choices), "{}", locale.locale_id);
-            assert!(help.contains(&format!("style_version={DEFAULT_NAMESPACE_STYLE}")));
+            assert!(!help.contains(DEFAULT_NAMESPACE_STYLE));
             let docs = render_docs_html(&nonce, false, i18n(locale));
+            assert!(!docs.contains(DEFAULT_NAMESPACE_STYLE));
+            assert!(docs.contains("style_version=brand-1"));
             assert!(docs.contains(concat!("hashavatar.app ", env!("CARGO_PKG_VERSION"))));
             assert!(docs.contains("/docs/openapi.json"));
         }
@@ -5556,6 +5564,7 @@ mod tests {
         let mut first = None;
         for path in [
             canonical.as_str(),
+            "/v1/avatar.webp?id=cat%40hashavatar.app&style_version=v2-alpha5",
             "/v1/avatar?id=cat%40hashavatar.app",
             "/avatar/cat/cat%40hashavatar.app/webp",
         ] {

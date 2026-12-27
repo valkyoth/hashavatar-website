@@ -1,9 +1,9 @@
 # Provenance
 
-Website 2.0.0 uses the canonical Hashavatar 2.0 CPU renderer. The exact
-renderer, core and formats packages are recorded in [Cargo.lock](Cargo.lock).
-Local beta verification used `2.0.0-beta.1` at upstream commit `b9b257f`.
-Published builds resolve the renderer through crates.io.
+Website 2.0.0 uses the canonical CPU renderer from
+[`hashavatar 2.0.0`](https://crates.io/crates/hashavatar/2.0.0).
+[Cargo.lock](Cargo.lock) records the crates.io sources and checksums for
+`hashavatar`, `hashavatar-core` and `hashavatar-formats`, all at `2.0.0`.
 
 The website explicitly supplies `public` and `v2-alpha5` as the default
 tenant and style namespace. The latter follows `hashavatar/render/v2-alpha5`,

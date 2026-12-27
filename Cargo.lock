@@ -443,7 +443,9 @@ dependencies = [
 
 [[package]]
 name = "hashavatar"
-version = "2.0.0-beta.1"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33f982fd5ac8b0b4c6b170e4727f364b9c4997f3038d88c85a2d630acceef9a7"
 dependencies = [
  "hashavatar-core",
  "hashavatar-formats",
@@ -451,7 +453,9 @@ dependencies = [
 
 [[package]]
 name = "hashavatar-core"
-version = "2.0.0-beta.1"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad3ea14674b61632ac6b0eed62b9dd2b57945586b1e3396eabcca7f5e65125c0"
 dependencies = [
  "sanitization",
  "sanitization-crypto-interop",
@@ -460,7 +464,9 @@ dependencies = [
 
 [[package]]
 name = "hashavatar-formats"
-version = "2.0.0-beta.1"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b70fb8beff3af9dd8132708267b3dffe09f059e8eb39f511c03cc8285a46ed69"
 dependencies = [
  "hashavatar-core",
  "image",

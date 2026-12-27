@@ -1,8 +1,9 @@
 # hashavatar-website 2.0.0 Release Notes
 
-The 2.0 website uses the new Hashavatar renderer and serves public WebP
-images on demand. You can copy a URL for an embed or download the exact
-image you want to keep. No account or object store is required.
+The 2.0 website uses [`hashavatar 2.0.0`](https://crates.io/crates/hashavatar/2.0.0)
+from crates.io and serves public WebP images on demand. You can copy a URL
+for an embed or download the exact image you want to keep. No account or
+object store is required.
 
 ## What Changed
 
@@ -29,8 +30,9 @@ image you want to keep. No account or object store is required.
 any images that must remain identical, or keep the
 [1.3 maintenance branch](https://github.com/valkyoth/hashavatar-website/tree/release/1.3)
 running separately. Old image routes still work but use the new renderer.
-The default website style namespace is `v2-alpha5`, a stable artwork
-identifier rather than the package version.
+Leave Style Version blank for the default artwork. The generator omits
+`style_version` from new links unless you enter a custom namespace.
+Earlier 2.0 preview links with an explicit default keep the same artwork.
 
 **Signed storage links are removed.** The website no longer includes S3 or
 the AWS SDK. `/v1/avatar/link` returns 404; `persist=true` or `redirect=true`
@@ -38,7 +40,7 @@ on query avatar requests returns 400. Remove `HASHAVATAR_S3_*` settings.
 No existing objects are migrated or deleted.
 
 Use a public image URL such as
-`/v1/avatar.webp?id=demo-42&tenant=public&style_version=v2-alpha5&kind=cat&size=256`.
+`/v1/avatar.webp?id=demo-42&tenant=public&kind=cat&size=256`.
 Keep the complete query string in CDN cache keys. Review the
 [migration guide](../VERSIONING.md) and [Cloudflare setup](../CLOUDFLARE.md)
 before reusing old URLs.

@@ -23,4 +23,4 @@ check /healthz application/json
 check / text/html
 check /docs/openapi.json application/json
 check /og.png image/png
-check '/v1/avatar.webp?id=demo-42&style_version=v2-alpha5&size=1024' image/webp
+check '/v1/avatar.webp?id=demo-42&size=1024' image/webp

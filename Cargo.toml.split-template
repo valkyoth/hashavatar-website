@@ -11,7 +11,7 @@ homepage = "https://hashavatar.app"
 documentation = "https://github.com/valkyoth/hashavatar-website"
 
 [dependencies]
-hashavatar = { version = "=2.0.0-beta.1", path = "../hashavatar", default-features = false, features = ["webp"] }
+hashavatar = { version = "=2.0.0", default-features = false, features = ["webp"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "query", "json"] }
 getrandom = { version = "0.4.4", default-features = false }

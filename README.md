@@ -33,11 +33,9 @@ Only the reusable renderer is published to crates.io.
 
 ## Quick Start
 
-Use the pinned Rust toolchain with [Cargo.toml](Cargo.toml) and
-[Cargo.lock](Cargo.lock). For a local renderer trial, the manifest names a
-sibling directory. The 2.0.0 trial uses `../hashavatar` at
-[`2.0.0-beta.1` (`b9b257f`)](https://github.com/valkyoth/hashavatar/commit/b9b257f).
-A checkout with the crates.io dependency needs no sibling repository.
+From the website checkout, use the [pinned Rust toolchain](rust-toolchain.toml).
+Cargo downloads [`hashavatar 2.0.0`](https://crates.io/crates/hashavatar/2.0.0)
+from crates.io using [Cargo.lock](Cargo.lock). No sibling repository is required.
 
 ```bash
 cargo run --locked
@@ -53,7 +51,7 @@ example binds to `0.0.0.0` by default, on a private network.
 | Area | Status |
 | --- | --- |
 | Website license | `EUPL-1.2` |
-| Renderer | Hashavatar 2.0, canonical CPU rendering, WebP only |
+| Renderer | `hashavatar 2.0.0` from crates.io, canonical CPU rendering, WebP only |
 | Pinned Rust toolchain | Rust `1.101.0` |
 | MSRV | Rust `1.101` |
 | Runtime container | Wolfi |
@@ -78,13 +76,13 @@ lives in [PROVENANCE.md](PROVENANCE.md). URL stability expectations live in
 ### Query Avatar
 
 ```text
-GET /v1/avatar.webp?id=demo-42&tenant=public&style_version=v2-alpha5&algorithm=sha512&kind=cat&background=themed&accessory=none&color=default&expression=default&shape=square&format=webp&size=256
+GET /v1/avatar.webp?id=demo-42&tenant=public&algorithm=sha512&kind=cat&background=themed&accessory=none&color=default&expression=default&shape=square&format=webp&size=256
 ```
 
 For an HTML embed, use the complete URL and escape the query separators:
 
 ```html
-<img src="https://hashavatar.app/v1/avatar.webp?id=demo-42&amp;tenant=public&amp;style_version=v2-alpha5&amp;kind=cat&amp;size=128"
+<img src="https://hashavatar.app/v1/avatar.webp?id=demo-42&amp;tenant=public&amp;kind=cat&amp;size=128"
      alt="Profile avatar" width="128" height="128">
 ```
 
@@ -98,7 +96,7 @@ Important query parameters:
 | --- | --- | --- |
 | `id` | `cat@hashavatar.app` | Public ID. An omitted ID uses the demo value. An explicitly empty ID is invalid. |
 | `tenant` | `public` | Namespace tenant for isolation. |
-| `style_version` | `v2-alpha5` | Artwork namespace, not a package version. Changing it changes the image. |
+| `style_version` | Omitted | Leave blank for the [default artwork](VERSIONING.md#stable-rendering-contract). A custom namespace such as `brand-1` changes the image. |
 | `algorithm` | `sha512` | Identity hash algorithm. Only `sha512` is supported. |
 | `kind` | `cat` | One of the 31 families listed below. |
 | `background` | `themed` | Background mode: `themed`, `white`, `black`, `dark`, `light`, `transparent`, `polka-dot`, `striped`, `checkerboard`, `grid`, `sunrise`, `ocean`, or `starry`. |
@@ -411,8 +409,8 @@ Run the complete local gate, including SBOMs and reproducibility:
 scripts/stable_release_gate.sh check
 ```
 
-The [release checklist](CONTRIBUTING.md#releasing-the-website) covers the
-crates.io switch and the stricter `release` gate. The repository includes:
+The [release checklist](CONTRIBUTING.md#releasing-the-website) covers registry
+verification and the stricter `release` gate. The repository includes:
 
 - release metadata validation
 - Markdown link checks
@@ -440,9 +438,8 @@ For self-hosting with Podman and Fluxheim, see:
 - [deploy/podman-compose.yml](deploy/podman-compose.yml)
 - [deploy/fluxheim.toml](deploy/fluxheim.toml)
 
-The standalone build requires the published renderer. Compose builds the
-website with the Wolfi runtime image and places Fluxheim in front of it as
-the public TLS reverse proxy. See [Cloudflare setup](CLOUDFLARE.md) for
+Compose builds the website with the Wolfi runtime image and places Fluxheim
+in front of it as the public TLS reverse proxy. See [Cloudflare setup](CLOUDFLARE.md) for
 cache eligibility and verification. Run the [origin check](deploy/README.md#check)
 on the server before routing traffic to the new deployment.
 
@@ -459,7 +456,7 @@ Manual workflow runs from the default branch also publish `dev`, `dev-wolfi`,
 ## Related Projects
 
 - [`hashavatar`](https://crates.io/crates/hashavatar)
-- [`hashavatar` docs](https://docs.rs/hashavatar/latest/hashavatar/)
+- [`hashavatar 2.0.0` docs](https://docs.rs/hashavatar/2.0.0/hashavatar/)
 - [`hashavatar` source](https://github.com/valkyoth/hashavatar)
 
 ## License

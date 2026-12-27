@@ -1,8 +1,8 @@
 # Hetzner Deployment With Podman Compose And Fluxheim
 
 This setup is intended for a single Hetzner server using Podman and Fluxheim.
-Use a 2.0.0 website checkout with a published renderer. The standalone build
-does not include a local `../hashavatar` trial. For existing 1.3 sites, review
+The website checkout pins `hashavatar 2.0.0` from crates.io and builds without
+a separate renderer checkout. For existing 1.3 sites, review
 [the artwork and storage migration](VERSIONING.md) first.
 
 ## What You Get

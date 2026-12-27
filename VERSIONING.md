@@ -17,8 +17,8 @@ pre-release renderer while preparing the next website release.
    `/v1/avatar/link` route is gone, and `persist=true` or `redirect=true` on
    query requests returns 400. Remove the old `HASHAVATAR_S3_*` environment
    variables. Existing stored objects remain under your control.
-3. Generate new links with `/v1/avatar.webp`. Include the ID, tenant, style
-   version and options. Check representative images before switching traffic.
+3. Generate new links with `/v1/avatar.webp`. Include the ID, tenant and
+   any custom options. Check representative images before switching traffic.
    The older `/v1/avatar` and path-style routes now render **2.0** artwork.
    The `v1` URL prefix identifies the HTTP interface, not the renderer.
 4. Preserve the full query string at the edge. For URLs shared with 1.3,
@@ -44,10 +44,12 @@ Within a major release line, the project aims to keep avatar output stable for t
 
 That means an application can cache and embed avatar URLs without expecting silent visual churn during normal minor and patch upgrades.
 
-The website's `v2-alpha5` default is part of the identity input. It tracks
-the renderer's `hashavatar/render/v2-alpha5` artwork contract and must not
-be renamed for a package release. When rendering the same image in your own
-code, explicitly pass the website's tenant and style version to the crate.
+The generator omits `style_version` when the field is blank. The server
+still uses `v2-alpha5` internally, so earlier URLs with that explicit value
+produce the same images. This namespace is an identity input, not a package
+version. To reproduce the website defaults in Rust, pass `public` and
+`v2-alpha5` as the tenant and style version. Values such as `v2` and
+`default` are custom namespaces, not aliases.
 
 Visual stability is not a guarantee of byte-identical encoding across codec
 updates. The ETag always identifies the actual WebP bytes returned.
@@ -64,7 +66,7 @@ Visual output may change when:
 ## Recommended Production Strategy
 
 - treat `tenant` as your product or environment namespace
-- pass `style_version=v2-alpha5` for the demo look, or choose your own
+- omit `style_version` for the demo look, or choose your own
   namespace for an intentional visual rollout
 - keep `algorithm=sha512` and `format=webp`; the public API rejects other modes
 - email-shaped identifiers are accepted, but stable internal ids or one-way

@@ -7,8 +7,8 @@ download the image and host it yourself.
 
 ## Upgrading From 1.3
 
-The 2.0.0 renderer changes the artwork. Use `/v1/avatar.webp` and an explicit
-`style_version=v2-alpha5` for the demo defaults. The old paths do not select
+The 2.0.0 renderer changes the artwork. Use `/v1/avatar.webp` and omit
+`style_version` for the demo defaults. The old paths do not select
 the old renderer. When reusing an existing URL, purge previous edge responses
 and allow for browser caches. Route old traffic to a separate 1.3 origin if
 the existing pixels must stay unchanged. See [Versioning](VERSIONING.md).
@@ -51,7 +51,7 @@ Use two GETs from the same location with **exactly the same URL**. Substitute
 `/v1/avatar` to check the extensionless route on an existing 1.3 deployment.
 
 ```bash
-url='https://hashavatar.app/v1/avatar.webp?id=demo-42&tenant=public&style_version=v2-alpha5&kind=cat&size=128'
+url='https://hashavatar.app/v1/avatar.webp?id=demo-42&tenant=public&kind=cat&size=128'
 for attempt in 1 2; do
   curl -fsS -D - -o /dev/null "$url" |
     grep -Ei '^(HTTP/|content-type:|cache-control:|etag:|cf-cache-status:|age:)'
