@@ -27,7 +27,7 @@ Only the reusable renderer is published to crates.io.
   selection changes the site text, not the artwork.
 - **Output:** The website uses lossless WebP. The renderer's optional GPU
   backends and AVIF encoder are not required. See the
-  [format comparison](release-notes/RELEASE_NOTES_2.0.0-alpha.8.md).
+  [format comparison](release-notes/RELEASE_NOTES_2.0.0.md#webp-and-avif).
 - **Integrations:** `/help` has copyable examples. `/docs` covers limits and
   HTTP responses. `/docs/openapi.json` lists the accepted values and defaults.
 
