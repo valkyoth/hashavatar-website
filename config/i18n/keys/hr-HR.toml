@@ -37,6 +37,7 @@ direct_url = "Izravni URL"
 machine_readable_api = "Strojno Čitljiv API"
 
 [preview]
+rate_limit = "Previše zahtjeva za avatarima. Pretpregledi će se automatski nastaviti."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare-friendly dugi cache headers"

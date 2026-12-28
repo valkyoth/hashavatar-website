@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Zvikumbiro zvemifananidzo yeavatar zvawandisa. Ratidzo dzichatangazve dzoga."
 api = "API"
 cache = "Cache"
 cache_text = "long cache headers dzakakodzera Cloudflare"

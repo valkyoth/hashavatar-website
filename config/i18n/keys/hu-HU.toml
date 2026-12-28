@@ -37,6 +37,7 @@ direct_url = "Közvetlen URL"
 machine_readable_api = "Géppel Olvasható API"
 
 [preview]
+rate_limit = "Túl sok avatarkérés érkezett. Az előnézetek automatikusan folytatódnak."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare-barát hosszú cache headers"

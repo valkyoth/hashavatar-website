@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Codsiyada avatar-ka ayaa aad u badan. Horudhacyadu si toos ah ayay u sii socon doonaan."
 api = "API"
 cache = "Cache"
 cache_text = "long cache headers ku habboon Cloudflare"

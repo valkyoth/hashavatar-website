@@ -37,6 +37,7 @@ direct_url = "URL trực tiếp"
 machine_readable_api = "API cho máy đọc"
 
 [preview]
+rate_limit = "Có quá nhiều yêu cầu tạo ảnh đại diện. Bản xem trước sẽ tự động hiển thị lại."
 api = "API"
 cache = "Bộ nhớ đệm"
 cache_text = "header cache dài hạn thân thiện với Cloudflare"

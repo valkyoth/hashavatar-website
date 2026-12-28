@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Hasabwe amashusho y’avatar menshi cyane. Igaragazambere rizakomeza ryikora."
 api = "API"
 cache = "Cache"
 cache_text = "long cache headers zibereye Cloudflare"

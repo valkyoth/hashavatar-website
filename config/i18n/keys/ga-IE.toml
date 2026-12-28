@@ -37,6 +37,7 @@ direct_url = "URL Díreach"
 machine_readable_api = "API Inléite ag Meaisín"
 
 [preview]
+rate_limit = "An iomarca iarratas ar abhatáir. Tosóidh na réamhamhairc arís go huathoibríoch."
 api = "API"
 cache = "Cache"
 cache_text = "cache headers fada atá cairdiúil do Cloudflare"

@@ -1,0 +1,7 @@
+version: "3.9"
+
+# Layer over podman-compose.yml only after configuring zone-specific origin pulls.
+services:
+  fluxheim:
+    volumes:
+      - ./fluxheim.cloudflare.toml:/etc/fluxheim/conf.d/cloudflare.toml:ro,Z

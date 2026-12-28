@@ -1,3 +1,24 @@
+#rate-limit-notice {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 12px 18px;
+  background: #a4262e;
+  color: white;
+  font-weight: 600;
+  line-height: 1.4;
+}
+#retry-countdown {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid #ffffff80;
+  border-radius: 4px;
+  font-variant-numeric: tabular-nums;
+}
 .hero {
   --field-line: #89949e;
   --selected: #006c70;
@@ -133,6 +154,10 @@ button:disabled, .button-link:not([href]) { opacity: 0.55; cursor: not-allowed; 
   background: white;
   box-shadow: 0 5px 16px rgba(32, 54, 60, 0.09);
 }
+.panel > * { grid-area: 1 / 1; }
+#rate-limit-notice:not([hidden]) + .hero .panel:has(#avatar-preview[hidden]) { display: none; }
+#retry-preview { z-index: 1; }
+.panel:has(#retry-preview:not([hidden])) img { opacity: 0.45; }
 .preview-meta {
   display: grid;
   gap: 6px;
@@ -174,6 +199,12 @@ button:disabled, .button-link:not([href]) { opacity: 0.55; cursor: not-allowed; 
   font-size: 0.875rem;
 }
 .example-card img { border-radius: 4px; }
+.example-card img:not([src]) {
+  border: none;
+  background: #e8efef;
+}
+#rate-limit-notice:not([hidden]) + .hero .example-card img:not([src]) { display: none; }
+.example-card:has(img:not([src])) { align-content: center; }
 .example-card[aria-pressed="true"] {
   border-color: var(--selected);
   box-shadow: inset 0 0 0 1px var(--selected);
@@ -213,6 +244,7 @@ button:disabled, .button-link:not([href]) { opacity: 0.55; cursor: not-allowed; 
     border-bottom: 1px solid var(--line);
   }
   .panel img { width: min(20svh, 192px); }
+  #rate-limit-notice:not([hidden]) + .hero .panel { position: static; }
   .hero :is(input, select, button, a) { scroll-margin-top: calc(20svh + 60px); }
 }
 @media (max-width: 520px) {

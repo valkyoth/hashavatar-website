@@ -37,6 +37,7 @@ direct_url = "Direkt URL"
 machine_readable_api = "Maschinneliesbar API"
 
 [preview]
+rate_limit = "Ze vill Ufroe fir Avataren. D’Virschau geet automatesch weider."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare-frëndlech laang cache headers"

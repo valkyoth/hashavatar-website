@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Daxwazên avataran zêde ne. Pêşdîtin dê bixwe ji nû ve dest pê bikin."
 api = "API"
 cache = "Cache"
 cache_text = "long cache headers guncan ji bo Cloudflare"

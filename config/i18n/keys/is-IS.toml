@@ -37,6 +37,7 @@ direct_url = "Beint URL"
 machine_readable_api = "Véllesanlegt API"
 
 [preview]
+rate_limit = "Of margar beiðnir um notandamyndir. Forskoðun hefst aftur sjálfkrafa."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare-vænir cache-headers með löngum líftíma"

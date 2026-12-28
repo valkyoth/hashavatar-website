@@ -1,3 +1,6 @@
+# Only the Cloudflare Compose overlay mounts a conf.d fragment.
+include_conf_d = true
+
 [server]
 listen = ["0.0.0.0:8080"]
 tls_listen = ["0.0.0.0:8443"]

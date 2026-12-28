@@ -37,6 +37,7 @@ direct_url = "直接URL"
 machine_readable_api = "機械可読API"
 
 [preview]
+rate_limit = "アバターのリクエストが多すぎます。プレビューは自動的に再開されます。"
 api = "API"
 cache = "キャッシュ"
 cache_text = "Cloudflareに適した長期キャッシュヘッダー"

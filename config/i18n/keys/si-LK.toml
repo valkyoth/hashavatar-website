@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "අවතාර සඳහා ඉල්ලීම් වැඩියි. පෙරදසුන් ස්වයංක්‍රීයව නැවත ආරම්භ වේ."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare සඳහා සුදුසු long cache headers"

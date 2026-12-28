@@ -37,6 +37,7 @@ direct_url = "URL directe"
 machine_readable_api = "API lisible par machine"
 
 [preview]
+rate_limit = "Trop de demandes d’avatars. Les aperçus reprendront automatiquement."
 api = "API"
 cache = "Cache"
 cache_text = "en-têtes de cache longue durée adaptés à Cloudflare"

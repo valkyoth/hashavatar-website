@@ -37,6 +37,7 @@ direct_url = "URL Direct"
 machine_readable_api = "API Citibil De Mașini"
 
 [preview]
+rate_limit = "Prea multe solicitări de avatare. Previzualizările se vor relua automat."
 api = "API"
 cache = "Cache"
 cache_text = "cache headers lungi prietenoase cu Cloudflare"

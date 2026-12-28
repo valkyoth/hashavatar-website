@@ -37,6 +37,7 @@ direct_url = "Direkt URL"
 machine_readable_api = "Maskinläsbart API"
 
 [preview]
+rate_limit = "För mikkel fyrispurningar um avatarer. Föråndsvisningę byriar um atter sjålw."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare-vänliga cachehuvuden med lång livslängd"

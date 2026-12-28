@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Avatar üçün çox sayda sorğu göndərilib. Önizləmələr avtomatik davam edəcək."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare üçün uyğun long cache headers"

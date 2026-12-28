@@ -37,6 +37,7 @@ direct_url = "Přímý URL"
 machine_readable_api = "Strojově Čitelné API"
 
 [preview]
+rate_limit = "Příliš mnoho požadavků na avatary. Náhledy se automaticky obnoví."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare-friendly dlouhé cache headers"

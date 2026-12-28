@@ -37,6 +37,7 @@ direct_url = "URL ישיר"
 machine_readable_api = "API קריא למכונה"
 
 [preview]
+rate_limit = "יותר מדי בקשות לאווטארים. התצוגות המקדימות יתחדשו אוטומטית."
 api = "API"
 cache = "Cache"
 cache_text = "cache headers ארוכים שמתאימים ל-Cloudflare"

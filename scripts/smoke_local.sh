@@ -73,7 +73,7 @@ if [ "$(cat "$TMP_DIR/health.json")" != '{"status":"ok"}' ]; then
 fi
 
 base="http://127.0.0.1:$port"
-query='id=cat@hashavatar.app&algorithm=sha512&kind=cat&background=themed&accessory=glasses&color=gold&expression=happy&shape=circle&format=webp&size=256'
+query='id=cat%40hashavatar.app&tenant=public&algorithm=sha512&kind=cat&background=themed&accessory=glasses&color=gold&expression=happy&shape=circle&format=webp&size=256'
 curl -sSf -D "$TMP_DIR/webp.headers" "$base/v1/avatar.webp?$query" \
     -o "$TMP_DIR/avatar.webp"
 grep -q '^RIFF' "$TMP_DIR/avatar.webp"
@@ -93,25 +93,28 @@ if grep -qi '^content-length:' "$TMP_DIR/head.headers"; then
     length=$(wc -c < "$TMP_DIR/avatar.webp" | tr -d ' ')
     grep -qi "^content-length: $length[[:space:]]*$" "$TMP_DIR/head.headers"
 fi
-curl -sSf "$base/v1/avatar?$query" -o "$TMP_DIR/legacy.webp"
+test "$(curl -sSI -o "$TMP_DIR/alias.headers" -w '%{http_code}' "$base/v1/avatar?$query")" = 308
+grep -Fiq "location: /v1/avatar.webp?$query" "$TMP_DIR/alias.headers"
+grep -qi '^cache-control: no-store' "$TMP_DIR/alias.headers"
+curl -sSfL --max-redirs 1 "$base/v1/avatar?$query" -o "$TMP_DIR/legacy.webp"
 cmp "$TMP_DIR/avatar.webp" "$TMP_DIR/legacy.webp"
-curl -sSf "$base/avatar/cat/example/webp" -o "$TMP_DIR/path.webp"
+curl -sSfL --max-redirs 1 "$base/avatar/cat/example/webp" -o "$TMP_DIR/path.webp"
 grep -q '^RIFF' "$TMP_DIR/path.webp"
 test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/v1/avatar/link")" = 404
 
 curl -sSf -D "$TMP_DIR/og.headers" \
-    "http://127.0.0.1:$port/og.png?id=cat@hashavatar.app&kind=cat" \
+    "http://127.0.0.1:$port/og.png?id=cat%40hashavatar.app&tenant=public&kind=cat" \
     -o "$TMP_DIR/og.png"
 test -s "$TMP_DIR/og.png"
 grep -qi '^content-type: image/png' "$TMP_DIR/og.headers"
 grep -qi '^content-security-policy:' "$TMP_DIR/og.headers"
 
-curl -sSf \
+curl -sSfL --max-redirs 1 \
     "http://127.0.0.1:$port/v1/avatar?id=planet@hashavatar.app&algorithm=sha512&kind=planet&background=themed&accessory=glasses&color=gold&expression=happy&shape=circle&format=webp&size=256" \
     -o "$TMP_DIR/unsupported-accessory.webp"
 grep -q '^RIFF' "$TMP_DIR/unsupported-accessory.webp"
 
-curl -sSf \
+curl -sSfL --max-redirs 1 \
     "http://127.0.0.1:$port/v1/avatar?id=wizard@hashavatar.app&algorithm=sha512&kind=wizard&background=starry&color=deep-sea-blue&expression=cool&shape=squircle&format=webp&size=256" \
     -o "$TMP_DIR/starry-background.webp"
 grep -q '^RIFF' "$TMP_DIR/starry-background.webp"

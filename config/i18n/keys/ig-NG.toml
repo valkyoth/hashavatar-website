@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "A rịọla ọtụtụ avatà. Ihe nlele ga-amalitekwa n’onwe ha."
 api = "API"
 cache = "Cache"
 cache_text = "long cache headers kwekọrọ na Cloudflare"

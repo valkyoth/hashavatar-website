@@ -16,6 +16,7 @@ a separate renderer checkout. For existing 1.3 sites, review
 
 - [`deploy/podman-compose.yml`](./deploy/podman-compose.yml)
 - [`deploy/fluxheim.toml`](./deploy/fluxheim.toml)
+- [Optional Cloudflare overlay](./deploy/podman-compose.cloudflare.yml)
 - [`Dockerfile`](./Dockerfile)
 
 ## Directory Layout
@@ -46,7 +47,7 @@ Recommended on the server:
 - podman-compose
 - a DNS record for `hashavatar.app` pointing to your server
 - a TLS certificate and private key mounted at `deploy/tls/hashavatar.app/fullchain.pem` and `deploy/tls/hashavatar.app/privkey.pem`
-- optional but recommended: Cloudflare proxy enabled in front of the origin
+- optional: Cloudflare proxy with a dedicated zone-level origin-pull CA
 
 Cloudflare Origin CA, Let's Encrypt, or another operator-managed certificate can
 be used. Fluxheim validates and serves the mounted certificate; this deployment
@@ -63,7 +64,12 @@ sudo chmod 0600 deploy/tls/hashavatar.app/privkey.pem
 
 ## Start The Stack
 
-From the root of the complete `hashavatar-website` checkout:
+For **Cloudflare**, follow the [authenticated origin procedure](./CLOUDFLARE.md#origin-and-visitor-addresses)
+instead. Use both Compose files for startup and updates. The direct profile
+does not trust Cloudflare headers, so using it behind Cloudflare groups
+visitors by edge IP.
+
+For **direct traffic**, from the root of the complete `hashavatar-website` checkout:
 
 ```bash
 podman-compose -f deploy/podman-compose.yml up -d --build
@@ -71,11 +77,8 @@ podman-compose -f deploy/podman-compose.yml up -d --build
 
 ## Update The Service
 
-After choosing the new release, rebuild from the repository root:
-
-```bash
-podman-compose -f deploy/podman-compose.yml up -d --build
-```
+After choosing the new release, repeat the [startup procedure](#start-the-stack)
+for the deployed profile.
 
 Run [`deploy/check-origin.sh`](deploy/README.md#check) on the server before
 sending traffic. Use the updated Fluxheim configuration with the `4KiB`

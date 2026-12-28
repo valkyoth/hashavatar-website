@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use hashavatar::{
@@ -50,7 +51,8 @@ const OG_TIMEOUT_MS: u64 = AVATAR_TIMEOUT_MS * 3;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_RATE_LIMIT_BUCKETS: usize = 65_536;
 const RATE_LIMIT_SHARDS: usize = 64;
-const MAX_CONCURRENT_RENDERS: usize = 64;
+const RENDER_BUDGET: usize = 16;
+const OG_RENDER_UNITS: u32 = 4;
 const INTERNAL_ERROR_MESSAGE: &str = "An internal server error occurred.";
 const MIN_SIZE: u32 = 64;
 const MAX_SIZE: u32 = 1024;
@@ -177,9 +179,6 @@ const RW_RW_KEYS_TOML: &str = include_str!("../config/i18n/keys/rw-RW.toml");
 const MG_MG_KEYS_TOML: &str = include_str!("../config/i18n/keys/mg-MG.toml");
 const SN_ZW_KEYS_TOML: &str = include_str!("../config/i18n/keys/sn-ZW.toml");
 const XH_ZA_KEYS_TOML: &str = include_str!("../config/i18n/keys/xh-ZA.toml");
-
-static RENDER_SLOTS: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_RENDERS)));
 
 #[derive(Debug, Clone, Deserialize)]
 struct LocaleConfig {
@@ -682,6 +681,7 @@ fn split_locale_path(path: &str) -> (&'static Locale, String) {
 struct AppState {
     trusted_proxies: TrustedProxies,
     rate_limiter: RateLimiter,
+    render_slots: Arc<Semaphore>,
     metrics: Metrics,
     observability: Observability,
 }
@@ -701,6 +701,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState {
         trusted_proxies: TrustedProxies::from_env()?,
         rate_limiter: RateLimiter::default(),
+        render_slots: Arc::new(Semaphore::new(RENDER_BUDGET)),
         metrics: Metrics::default(),
         observability,
     };
@@ -742,34 +743,42 @@ fn app_router(state: AppState) -> Router {
             add_page_nonce,
         ));
 
-    generator
-        .merge(info)
-        .route("/docs/openapi.json", get(openapi_json))
-        .route("/robots.txt", get(robots_txt))
-        .route("/sitemap.xml", get(sitemap_xml))
-        .route("/favicon.svg", get(favicon_svg))
-        .route("/site.webmanifest", get(site_webmanifest))
-        .route("/og.png", get(og_png))
-        .route(
-            "/metrics",
-            get(metrics_json).route_layer(middleware::from_fn(require_loopback_peer)),
-        )
-        .route("/healthz", get(healthz))
+    // Charge a matched route once, before any path, query or body extraction.
+    let quota = |route| middleware::from_fn_with_state((state.clone(), route), rate_limit_gate);
+    let avatars = Router::new()
+        .route("/v1/avatar", get(query_avatar))
+        .route(AVATAR_ENDPOINT, get(query_avatar))
+        .route("/avatar/{kind}/{identity}/{format}", get(path_avatar))
+        .route_layer(quota(RateLimitRoute::Avatar));
+    let telemetry = Router::new()
         .route("/telemetry/page-visible", post(telemetry_page_visible))
         .route("/telemetry/click", post(telemetry_click))
         .route(
             "/telemetry/avatar-generate",
             post(telemetry_avatar_generate),
         )
-        .route("/v1/avatar", get(query_avatar))
-        .route(AVATAR_ENDPOINT, get(query_avatar))
-        .route("/avatar/{kind}/{identity}/{format}", get(path_avatar))
+        .route_layer(quota(RateLimitRoute::Telemetry));
+
+    generator
+        .merge(info)
+        .merge(avatars)
+        .merge(telemetry)
+        .route("/docs/openapi.json", get(openapi_json))
+        .route("/robots.txt", get(robots_txt))
+        .route("/sitemap.xml", get(sitemap_xml))
+        .route("/favicon.svg", get(favicon_svg))
+        .route("/site.webmanifest", get(site_webmanifest))
+        .route(
+            "/og.png",
+            get(og_png).route_layer(quota(RateLimitRoute::OgImage)),
+        )
+        .route(
+            "/metrics",
+            get(metrics_json).route_layer(middleware::from_fn(require_loopback_peer)),
+        )
+        .route("/healthz", get(healthz))
         .with_state(state.clone())
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            telemetry_gate,
-        ))
         .layer(middleware::from_fn_with_state(state, observe_request))
         .layer(middleware::from_fn(add_security_headers))
 }
@@ -1668,18 +1677,29 @@ fn openapi_document() -> serde_json::Value {
         "schema": {"type": "integer", "minimum": MIN_SIZE, "maximum": MAX_SIZE, "default": DEFAULT_SIZE}
     }));
     parameters.push(validator.clone());
+    let retry_headers = serde_json::json!({
+        "Retry-After": {
+            "description": "Seconds to wait before requesting another avatar",
+            "schema": {"type": "integer", "minimum": 1}
+        }
+    });
     let responses = serde_json::json!({
         "200": {"description": "WebP avatar", "content": {"image/webp": {}},
                 "headers": {"ETag": {"schema": {"type":"string"}}}},
         "304": {"description": "Not modified"},
-        "400": {"description": "Invalid avatar parameters"},
+        "308": {
+            "description": "Use the canonical image URL for GET and HEAD. No image was rendered.",
+            "headers": {"Location": {"description": "Same-origin image path and query", "schema": {"type": "string", "format": "uri-reference"}}}
+        },
+        "400": {"description": "Invalid, unknown or repeated avatar parameters"},
         "408": {"description": "Generation timed out"},
-        "429": {"description": "Rate limit exceeded"},
+        "429": {"description": "Rate limit exceeded", "headers": retry_headers},
         "500": {"description": "Internal server error"},
-        "503": {"description": "Server busy"}
+        "503": {"description": "Insufficient render capacity", "headers": retry_headers}
     });
     let query = serde_json::json!({
         "summary": "Generate a WebP avatar",
+        "description": "Only the listed query parameters are supported. Supply each at most once.",
         "parameters": parameters,
         "responses": responses
     });
@@ -1688,7 +1708,7 @@ fn openapi_document() -> serde_json::Value {
         "info": {
             "title": "hashavatar.app API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Public WebP avatars. All three image routes share one rate limit. Keep the full query string in cache keys."
+            "description": "Public WebP avatars. All three image routes share one rate limit, including invalid requests. Keep the full query string in cache keys."
         },
         "servers": [{ "url": SITE_URL }],
         "paths": {
@@ -1697,7 +1717,7 @@ fn openapi_document() -> serde_json::Value {
             "/avatar/{kind}/{identity}/{format}": {
                 "get": {
                     "summary": "Path-style avatar URL",
-                    "description": format!("Uses the default style, tenant {DEFAULT_NAMESPACE_TENANT}, style_version {DEFAULT_NAMESPACE_STYLE} and size {DEFAULT_SIZE}."),
+                    "description": format!("Uses the default style, tenant {DEFAULT_NAMESPACE_TENANT}, style_version {DEFAULT_NAMESPACE_STYLE} and size {DEFAULT_SIZE}. Does not accept query parameters."),
                     "parameters": [
                         {"name":"kind","in":"path","required":true,"schema":{"type":"string","enum":AvatarKind::ALL.map(|kind| kind.as_str())}},
                         {"name":"identity","in":"path","required":true,"description":identity,"schema":{"type":"string","minLength":1}},
@@ -1713,15 +1733,12 @@ fn openapi_document() -> serde_json::Value {
 
 async fn og_png(
     State(state): State<AppState>,
-    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Query(query): Query<OgQuery>,
+    uri: Uri,
+    query: Result<Query<OgQuery>, QueryRejection>,
 ) -> Response {
-    if let Err(response) =
-        enforce_limits(&state, &headers, peer_addr.ip(), RateLimitRoute::OgImage).await
-    {
-        return *response;
-    }
+    let Ok(Query(query)) = query else {
+        return bad_request("invalid Open Graph image query");
+    };
 
     let title_id = query
         .id
@@ -1756,7 +1773,12 @@ async fn og_png(
         Err(message) => return bad_request(&message),
     };
 
-    let render_permit = match RENDER_SLOTS.clone().try_acquire_owned() {
+    let canonical = og_image_url(&title_id, &tenant, &style_version, lead_kind);
+    if let Some(redirect) = canonical_redirect(&uri, &canonical) {
+        return redirect;
+    }
+
+    let render_permit = match state.render_slots.try_acquire_many_owned(OG_RENDER_UNITS) {
         Ok(permit) => permit,
         Err(_) => return server_busy(),
     };
@@ -1886,32 +1908,6 @@ struct AvatarGenerateTelemetryPayload {
     expression: String,
     shape: String,
     size: u32,
-}
-
-async fn telemetry_gate(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    if !request.uri().path().starts_with("/telemetry/") {
-        return next.run(request).await;
-    }
-
-    let Some(peer_addr) = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|connect_info| connect_info.0)
-    else {
-        return internal_error("missing peer address for telemetry rate limit");
-    };
-    if let Err(response) = enforce_limits(
-        &state,
-        request.headers(),
-        peer_addr.ip(),
-        RateLimitRoute::Telemetry,
-    )
-    .await
-    {
-        return *response;
-    }
-
-    next.run(request).await
 }
 
 async fn telemetry_page_visible(
@@ -2198,8 +2194,16 @@ impl RateLimiter {
             + u128::from(bucket.current_count) * window_nanos;
         let limit_scaled = u128::from(limit) * window_nanos;
         if effective_scaled >= limit_scaled {
-            let remaining = RATE_LIMIT_WINDOW.saturating_sub(elapsed).as_secs().max(1);
-            return Err(remaining);
+            // Once the window rolls over, previous traffic decays continuously.
+            // Wait until the weighted count is strictly below the limit, not
+            // necessarily until the next rollover. Round up for Retry-After.
+            let blocked_nanos = if bucket.current_count >= limit {
+                remaining_nanos
+            } else {
+                (effective_scaled - limit_scaled) / u128::from(bucket.previous_count)
+            };
+            let seconds = blocked_nanos / Duration::from_secs(1).as_nanos() + 1;
+            return Err(u64::try_from(seconds).unwrap_or(RATE_LIMIT_WINDOW.as_secs()));
         }
         bucket.current_count = bucket.current_count.saturating_add(1);
         Ok(())
@@ -2296,6 +2300,21 @@ impl Metrics {
     }
 }
 
+async fn rate_limit_gate(
+    State((state, route)): State<(AppState, RateLimitRoute)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        return internal_error("missing peer address for rate limit");
+    };
+    if let Err(response) = enforce_limits(&state, request.headers(), peer.ip(), route).await {
+        return *response;
+    }
+
+    next.run(request).await
+}
+
 async fn enforce_limits(
     state: &AppState,
     headers: &HeaderMap,
@@ -2347,33 +2366,33 @@ fn client_ip(headers: &HeaderMap, peer_ip: IpAddr, trusted_proxies: &TrustedProx
     if !trusted_proxies.contains(peer_ip) {
         return rate_limit_ip_identity(peer_ip);
     }
+    rate_limit_ip_identity(forwarded_client_ip(headers, trusted_proxies).unwrap_or(peer_ip))
+}
 
-    if let Some(ip) = single_ip_header(headers, "cf-connecting-ip")
-        && is_global_client_ip(ip)
-    {
-        return rate_limit_ip_identity(ip);
+fn forwarded_client_ip(headers: &HeaderMap, trusted_proxies: &TrustedProxies) -> Option<IpAddr> {
+    if !headers.contains_key("x-forwarded-for") {
+        let name = ["cf-connecting-ip", "x-real-ip"]
+            .into_iter()
+            .find(|name| headers.contains_key(*name))?;
+        return single_ip_header(headers, name).filter(|ip| is_global_client_ip(*ip));
     }
 
-    if let Some(ip) = single_ip_header(headers, "x-real-ip")
-        && is_global_client_ip(ip)
-    {
-        return rate_limit_ip_identity(ip);
-    }
-
-    if let Some(value) = headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-    {
-        for candidate in value.split(',').rev() {
-            if let Ok(ip) = candidate.trim().parse::<IpAddr>().map(normalize_ip)
-                && !trusted_proxies.contains(ip)
-                && is_global_client_ip(ip)
-            {
-                return rate_limit_ip_identity(ip);
+    // Repeated fields form one chain. Nothing to the left of the first
+    // untrusted or malformed hop is authoritative, even on a private network.
+    for value in headers.get_all("x-forwarded-for").iter().rev() {
+        for candidate in value.to_str().ok()?.rsplit(',') {
+            let ip = normalize_ip(candidate.trim().parse().ok()?);
+            if trusted_proxies.contains(ip) {
+                continue;
             }
+            let private = match ip {
+                IpAddr::V4(ip) => ip.is_private(),
+                IpAddr::V6(ip) => ip.is_unique_local(),
+            };
+            return (private || is_global_client_ip(ip)).then_some(ip);
         }
     }
-    rate_limit_ip_identity(peer_ip)
+    None
 }
 
 fn rate_limit_ip_identity(ip: IpAddr) -> String {
@@ -2432,11 +2451,12 @@ fn is_global_client_ip(ip: IpAddr) -> bool {
 }
 
 fn single_ip_header(headers: &HeaderMap, header_name: &'static str) -> Option<IpAddr> {
-    headers
-        .get(header_name)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<IpAddr>().ok())
-        .map(normalize_ip)
+    let mut values = headers.get_all(header_name).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    value.to_str().ok()?.trim().parse().ok().map(normalize_ip)
 }
 
 fn normalize_ip(ip: IpAddr) -> IpAddr {
@@ -2451,29 +2471,33 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
 
 async fn query_avatar(
     State(state): State<AppState>,
-    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    uri: Uri,
     headers: HeaderMap,
-    Query(query): Query<AvatarQuery>,
+    query: Result<Query<AvatarQuery>, QueryRejection>,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return bad_request("invalid avatar query");
+    };
     let request = match AvatarRequest::from_query(query) {
         Ok(request) => request,
         Err(message) => return bad_request(&message),
     };
 
-    if let Err(response) =
-        enforce_limits(&state, &headers, peer_addr.ip(), RateLimitRoute::Avatar).await
-    {
-        return *response;
-    }
-    serve_avatar(state, request, &headers).await
+    serve_avatar(state, request, &uri, &headers).await
 }
 
 async fn path_avatar(
     State(state): State<AppState>,
-    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    uri: Uri,
     headers: HeaderMap,
-    Path(path): Path<PathAvatar>,
+    path: Result<Path<PathAvatar>, PathRejection>,
 ) -> Response {
+    let Ok(Path(path)) = path else {
+        return bad_request("invalid avatar path");
+    };
+    if uri.query().is_some_and(|query| !query.is_empty()) {
+        return bad_request("avatar path does not accept query parameters");
+    }
     let kind = match AvatarKind::from_avatar_name(&path.kind) {
         Some(kind) => kind,
         None => return bad_request("unsupported avatar kind"),
@@ -2485,37 +2509,30 @@ async fn path_avatar(
 
     let request = AvatarRequest {
         identity: path.identity,
-        namespace_tenant: DEFAULT_NAMESPACE_TENANT.to_string(),
-        namespace_style: DEFAULT_NAMESPACE_STYLE.to_string(),
         kind,
-        background: AvatarBackground::Themed,
-        accessory: DEFAULT_ACCESSORY,
-        color: DEFAULT_COLOR,
-        expression: DEFAULT_EXPRESSION,
-        shape: DEFAULT_SHAPE,
         format,
-        size: DEFAULT_SIZE,
+        ..AvatarRequest::default()
     };
     if let Err(message) = request.validate() {
         return bad_request(&message);
     }
 
-    if let Err(response) =
-        enforce_limits(&state, &headers, peer_addr.ip(), RateLimitRoute::Avatar).await
-    {
-        return *response;
-    }
-    serve_avatar(state, request, &headers).await
+    serve_avatar(state, request, &uri, &headers).await
 }
 
 async fn serve_avatar(
     state: AppState,
     request: AvatarRequest,
+    uri: &Uri,
     request_headers: &HeaderMap,
 ) -> Response {
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    if let Some(redirect) = canonical_redirect(uri, &request.canonical_url()) {
+        return redirect;
+    }
+
     let started = Instant::now();
-    let asset = match generate_avatar_asset(request.clone()).await {
+    let asset = match generate_avatar_asset(state.render_slots, request.clone()).await {
         Ok(asset) => asset,
         Err(response) => return *response,
     };
@@ -2550,11 +2567,22 @@ async fn serve_avatar(
     (StatusCode::OK, headers, asset.into_bytes()).into_response()
 }
 
-async fn generate_avatar_asset(request: AvatarRequest) -> Result<EncodedAvatar, Box<Response>> {
-    let render_permit = RENDER_SLOTS
-        .clone()
-        .try_acquire_owned()
+fn render_units(size: u32) -> u32 {
+    match size {
+        ..=256 => 1,
+        257..=512 => 2,
+        _ => 4,
+    }
+}
+
+async fn generate_avatar_asset(
+    slots: Arc<Semaphore>,
+    request: AvatarRequest,
+) -> Result<EncodedAvatar, Box<Response>> {
+    let render_permit = slots
+        .try_acquire_many_owned(render_units(request.size))
         .map_err(|_| Box::new(server_busy()))?;
+    // A timed-out or disconnected caller must not release a running render's units.
     let render = tokio::task::spawn_blocking(move || {
         let _render_permit = render_permit;
         build_avatar_asset(&request)
@@ -3030,6 +3058,7 @@ fn shared_page_styles() -> &'static str {
     .card h2, .card p { margin: 0; }
     pre {
       white-space: pre-wrap;
+      overflow-wrap: anywhere;
       margin: 0;
       padding: 14px;
       background: #f3f7f7;
@@ -3396,23 +3425,44 @@ fn render_nav_html(i18n: I18n) -> String {
     )
 }
 
+fn canonical_redirect(uri: &Uri, canonical: &str) -> Option<Response> {
+    // Compare the wire representation, not decoded values. Only the canonical
+    // image should occupy a shared cache entry, never each spelling of its URL.
+    let incoming = uri.path_and_query().map(|value| value.as_str());
+    (incoming != Some(canonical)).then(|| no_store(Redirect::permanent(canonical)))
+}
+
+fn image_url(
+    path: &str,
+    identity: &str,
+    tenant: &str,
+    style_version: &str,
+    options: &[(&str, &str)],
+) -> String {
+    // Match URLSearchParams in the generator, including the optional namespace.
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query
+        .append_pair("id", identity.trim())
+        .append_pair("tenant", tenant)
+        .extend_pairs(options);
+    if style_version != DEFAULT_NAMESPACE_STYLE {
+        query.append_pair("style_version", style_version);
+    }
+    format!("{path}?{}", query.finish())
+}
+
+fn og_image_url(identity: &str, tenant: &str, style_version: &str, kind: AvatarKind) -> String {
+    image_url(
+        "/og.png",
+        identity,
+        tenant,
+        style_version,
+        &[("kind", kind.as_str())],
+    )
+}
+
 fn default_avatar_url() -> String {
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs([
-            ("id", DEFAULT_ID),
-            ("tenant", DEFAULT_NAMESPACE_TENANT),
-            ("algorithm", DEFAULT_HASH_ALGORITHM),
-            ("kind", AvatarKind::Cat.as_str()),
-            ("background", AvatarBackground::Themed.as_str()),
-            ("accessory", accessory_name(DEFAULT_ACCESSORY)),
-            ("color", DEFAULT_COLOR.as_str()),
-            ("expression", DEFAULT_EXPRESSION.as_str()),
-            ("shape", DEFAULT_SHAPE.as_str()),
-            ("format", "webp"),
-            ("size", &DEFAULT_SIZE.to_string()),
-        ])
-        .finish();
-    format!("{AVATAR_ENDPOINT}?{query}")
+    AvatarRequest::default().canonical_url()
 }
 
 fn render_meta_tags(
@@ -3424,8 +3474,13 @@ fn render_meta_tags(
 ) -> String {
     let canonical = format!("{SITE_URL}{}", localized_path(i18n.locale, path));
     let preview_image = format!(
-        "{site}/og.png?id=hashavatar.app&kind=monster",
-        site = SITE_URL
+        "{SITE_URL}{}",
+        og_image_url(
+            SITE_NAME,
+            DEFAULT_NAMESPACE_TENANT,
+            DEFAULT_NAMESPACE_STYLE,
+            AvatarKind::Monster
+        )
     );
     let full_title = format!("{title} · {SITE_NAME}");
 
@@ -3706,6 +3761,10 @@ fn render_index_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) 
 <body>
   <main>
     {nav}
+    <div id="rate-limit-notice" hidden data-request-limit="{avatar_limit}" data-window-seconds="{window_seconds}">
+      <span role="alert">{rate_limit_notice}</span>
+      <span id="retry-countdown" role="timer" dir="ltr"></span>
+    </div>
     <section class="hero">
       <div class="copy">
         <div class="intro">
@@ -3815,7 +3874,8 @@ fn render_index_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) 
 
       <div class="preview">
         <div class="panel">
-          <img id="avatar-preview" src="{default_url}" width="256" height="256" alt="Cat" fetchpriority="high" />
+          <noscript><img src="{default_url}" width="256" height="256" alt="Cat" /></noscript>
+          <img id="avatar-preview" width="256" height="256" alt="Cat" hidden />
           <button type="button" class="secondary" id="retry-preview" hidden>&#x21bb; {retry_label}</button>
         </div>
 
@@ -3857,6 +3917,9 @@ fn render_index_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) 
         demo_styles = include_str!("demo.css"),
         demo_script = include_str!("demo.js"),
         preset_page_size = PRESET_PAGE_SIZE,
+        avatar_limit = RateLimitRoute::Avatar.limit(),
+        window_seconds = RATE_LIMIT_WINDOW.as_secs(),
+        rate_limit_notice = i18n.t_attr("preview.rate_limit", "Too many avatar requests. Previews will resume automatically."),
         meta_tags = render_meta_tags(
             &i18n.t("hero.title", "Hashavatar Demo Website"),
             &description,
@@ -3919,6 +3982,12 @@ fn help_choices_html() -> String {
 }
 
 fn render_help_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -> String {
+    let example = AvatarRequest {
+        identity: "demo-42".into(),
+        kind: AvatarKind::Robot,
+        ..AvatarRequest::default()
+    };
+    let example_url = escape_html_attribute(&format!("{SITE_URL}{}", example.canonical_url()));
     render_page_html(PageHtmlParams {
         page_title: i18n.t("pages.help.title", "Help"),
         description: i18n.t(
@@ -3937,19 +4006,19 @@ fn render_help_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -
   <section class="card">
     <h2>{basic_url}</h2>
     <p>{basic_url_text}</p>
-    <pre><code>https://{site}{AVATAR_ENDPOINT}?id=demo-42&amp;kind=robot&amp;tenant={DEFAULT_NAMESPACE_TENANT}</code></pre>
+    <pre><code>{example_url}</code></pre>
   </section>
   <section class="card">
     <h2>{path_style}</h2>
     <p>{path_style_text}</p>
     <pre><code>https://{site}/avatar/fox/fox%40hashavatar.app/webp</code></pre>
-    <p dir="ltr"><code>tenant={DEFAULT_NAMESPACE_TENANT}</code> · {DEFAULT_SIZE} px</p>
+    <p dir="ltr"><code>308</code> &rarr; <code>{AVATAR_ENDPOINT}</code> · {DEFAULT_SIZE} px</p>
   </section>
   <section class="card">
     <h2>{html_example}</h2>
     <pre><code>&lt;img
   src="{embed_url}"
-  alt="Generated monster avatar"
+  alt="Generated robot avatar"
 /&gt;</code></pre>
   </section>
   <section class="card">
@@ -3958,7 +4027,14 @@ fn render_help_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -
 avatarUrl.search = new URLSearchParams({{
   id: "demo-42",
   tenant: "{DEFAULT_NAMESPACE_TENANT}",
+  algorithm: "{DEFAULT_HASH_ALGORITHM}",
   kind: "robot",
+  background: "themed",
+  accessory: "none",
+  color: "default",
+  expression: "default",
+  shape: "square",
+  format: "webp",
   size: "{DEFAULT_SIZE}",
 }}).toString();</code></pre>
   </section>
@@ -3987,9 +4063,7 @@ avatarUrl.search = new URLSearchParams({{
             basic_url_text = i18n.t_attr("pages.help.basic_url_text", "Use the query endpoint when you want a simple public image URL."),
             path_style = i18n.t_attr("pages.help.path_style", "Path Style URL"),
             path_style_text = i18n.t_attr("pages.help.path_style_text", "Use the path form if you prefer cleaner embed URLs."),
-            embed_url = escape_html_attribute(&format!(
-                "{SITE_URL}{AVATAR_ENDPOINT}?id=demo-42&amp;kind=monster&amp;shape=hexagon&amp;size={DEFAULT_SIZE}"
-            )),
+            embed_url = escape_html_attribute(&example_url),
             html_example = i18n.t_attr("pages.help.html_example", "HTML Example"),
             javascript_example = i18n.t_attr("pages.help.javascript_example", "JavaScript Example"),
             choices = help_choices_html(),
@@ -4025,7 +4099,8 @@ fn render_docs_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -
     <li><code>GET /docs/openapi.json</code>: {machine_api_label}</li>
   </ul>
   <p><strong>{cache_label}</strong>: {cache_text}</p>
-  <p dir="ltr"><code>GET</code> / <code>HEAD</code> · <code>ETag</code> &rarr; <code>If-None-Match</code> &rarr; <code>304 Not Modified</code></p>
+  <p dir="ltr"><code>GET</code> / <code>HEAD</code> · <code>308 Permanent Redirect</code> &rarr; <code>Location: {AVATAR_ENDPOINT}?...</code></p>
+  <p dir="ltr"><code>ETag</code> &rarr; <code>If-None-Match</code> &rarr; <code>304 Not Modified</code></p>
 </section>
 <section class="card">
   <h2>{operational_endpoints}</h2>
@@ -4035,7 +4110,7 @@ fn render_docs_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -
   <section class="card">
     <h2>{namespace_support}</h2>
     <p>{namespace_text}</p>
-    <pre><code>GET https://{site}{AVATAR_ENDPOINT}?id=demo-42&amp;tenant=acme&amp;style_version=brand-1&amp;algorithm=sha512&amp;kind=wizard&amp;background=white&amp;accessory=hat&amp;color=deep-sea-blue&amp;expression=cool&amp;shape=squircle&amp;format=webp&amp;size={DEFAULT_SIZE}</code></pre>
+    <pre><code>GET {SITE_URL}{AVATAR_ENDPOINT}?id=demo-42&amp;tenant=acme&amp;algorithm=sha512&amp;kind=wizard&amp;background=white&amp;accessory=hat&amp;color=deep-sea-blue&amp;expression=cool&amp;shape=squircle&amp;format=webp&amp;size={DEFAULT_SIZE}&amp;style_version=brand-1</code></pre>
   </section>
   <section class="card">
     <h2>{anonymous_ids}</h2>
@@ -4056,7 +4131,7 @@ fn render_docs_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -
   <ul>
     <li><code>400</code>: {error_bad_request}</li>
     <li><code>408</code>: {timeouts}</li>
-    <li><code>429</code>: {error_rate_limit}</li>
+    <li><code>429</code>: {error_rate_limit} (<code>Retry-After</code>)</li>
     <li><code>500 Internal Server Error</code></li>
     <li><code>503 Service Unavailable</code></li>
   </ul>
@@ -4066,7 +4141,6 @@ fn render_docs_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n) -
   <p>{openapi_text} <a class="inline-link" href="/docs/openapi.json">/docs/openapi.json</a>.</p>
 </section>
 "#,
-            site = SITE_NAME,
             basic_url = i18n.t_attr("pages.help.basic_url", "Basic URL"),
             path_style = i18n.t_attr("pages.help.path_style", "Path Style URL"),
             machine_api_label = i18n.t_attr("form.machine_readable_api", "Machine-Readable API"),
@@ -4212,6 +4286,7 @@ fn render_privacy_html(csp_nonce: &CspNonce, telemetry_enabled: bool, i18n: I18n
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OgQuery {
     id: Option<String>,
     tenant: Option<String>,
@@ -4220,6 +4295,7 @@ struct OgQuery {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AvatarQuery {
     id: Option<String>,
     kind: Option<String>,
@@ -4233,9 +4309,6 @@ struct AvatarQuery {
     size: Option<u32>,
     tenant: Option<String>,
     style_version: Option<String>,
-    // Recognise retired options only to avoid silently promising a stored image.
-    persist: Option<bool>,
-    redirect: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4308,13 +4381,46 @@ impl std::fmt::Debug for AvatarRequest {
     }
 }
 
-impl AvatarRequest {
-    fn from_query(query: AvatarQuery) -> Result<Self, String> {
-        if query.persist == Some(true) || query.redirect == Some(true) {
-            return Err(
-                "persist and redirect are no longer supported; use the public image URL".into(),
-            );
+impl Default for AvatarRequest {
+    fn default() -> Self {
+        Self {
+            identity: DEFAULT_ID.to_string(),
+            namespace_tenant: DEFAULT_NAMESPACE_TENANT.to_string(),
+            namespace_style: DEFAULT_NAMESPACE_STYLE.to_string(),
+            kind: AvatarKind::Cat,
+            background: AvatarBackground::Themed,
+            accessory: DEFAULT_ACCESSORY,
+            color: DEFAULT_COLOR,
+            expression: DEFAULT_EXPRESSION,
+            shape: DEFAULT_SHAPE,
+            format: AvatarRequestFormat::Webp,
+            size: DEFAULT_SIZE,
         }
+    }
+}
+
+impl AvatarRequest {
+    fn canonical_url(&self) -> String {
+        image_url(
+            AVATAR_ENDPOINT,
+            &self.identity,
+            &self.namespace_tenant,
+            &self.namespace_style,
+            &[
+                ("algorithm", DEFAULT_HASH_ALGORITHM),
+                ("kind", self.kind.as_str()),
+                ("background", self.background.as_str()),
+                ("accessory", accessory_name(self.effective_accessory())),
+                ("color", self.color.as_str()),
+                ("expression", self.effective_expression().as_str()),
+                ("shape", self.shape.as_str()),
+                ("format", self.format.as_str()),
+                ("size", &self.size.to_string()),
+            ],
+        )
+    }
+
+    fn from_query(query: AvatarQuery) -> Result<Self, String> {
         validate_hash_algorithm(query.algorithm.as_deref())?;
         let format = match query.format.as_deref().map(str::trim) {
             Some(raw) if !raw.is_empty() => AvatarRequestFormat::from_str(raw)
@@ -4438,13 +4544,24 @@ mod tests {
         AppState {
             trusted_proxies: TrustedProxies::default(),
             rate_limiter: RateLimiter::with_capacity(64),
+            render_slots: Arc::new(Semaphore::new(RENDER_BUDGET)),
             metrics: Metrics::default(),
             observability: Observability::disabled(),
         }
     }
 
     async fn get_image(app: &Router, path: &str, validator: Option<&str>) -> Response {
+        request_image(app, "GET", path, validator).await
+    }
+
+    async fn request_image(
+        app: &Router,
+        method: &str,
+        path: &str,
+        validator: Option<&str>,
+    ) -> Response {
         let mut builder = Request::builder()
+            .method(method)
             .uri(path)
             .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8080))));
         if let Some(tag) = validator {
@@ -4474,18 +4591,17 @@ mod tests {
 
     fn test_avatar_request(format: AvatarRequestFormat) -> AvatarRequest {
         AvatarRequest {
-            identity: DEFAULT_ID.to_string(),
-            namespace_tenant: DEFAULT_NAMESPACE_TENANT.to_string(),
-            namespace_style: DEFAULT_NAMESPACE_STYLE.to_string(),
-            kind: AvatarKind::Cat,
-            background: AvatarBackground::Themed,
-            accessory: DEFAULT_ACCESSORY,
-            color: DEFAULT_COLOR,
-            expression: DEFAULT_EXPRESSION,
-            shape: DEFAULT_SHAPE,
             format,
-            size: 256,
+            ..AvatarRequest::default()
         }
+    }
+
+    fn avatar_url_at_size(size: u32) -> String {
+        AvatarRequest {
+            size,
+            ..AvatarRequest::default()
+        }
+        .canonical_url()
     }
 
     #[tokio::test]
@@ -4533,7 +4649,25 @@ mod tests {
             .await
             .expect_err("previous-window traffic should still count at the boundary");
 
-        assert!((1..=60).contains(&retry_after));
+        assert_eq!(retry_after, 1);
+    }
+
+    #[tokio::test]
+    async fn retry_after_tracks_the_next_available_avatar_slot() {
+        let limiter = RateLimiter::with_capacity(8);
+        let key = "avatar:127.0.0.1".to_string();
+        let start = Instant::now();
+        let limit = RateLimitRoute::Avatar.limit();
+        for _ in 0..limit {
+            assert!(limiter.check_at(key.clone(), limit, start).await.is_ok());
+        }
+        let check = |ms| limiter.check_at(key.clone(), limit, start + Duration::from_millis(ms));
+        assert_eq!(check(10_250).await, Err(50));
+        assert_eq!(check(59_900).await, Err(1));
+        assert_eq!(check(60_000).await, Err(1));
+        assert_eq!(check(60_250).await, Ok(()));
+        assert_eq!(check(60_250).await, Err(1));
+        assert_eq!(check(61_250).await, Ok(()));
     }
 
     #[tokio::test]
@@ -4577,10 +4711,46 @@ mod tests {
         assert!(capacity >= 65_536);
     }
 
-    #[test]
-    fn render_concurrency_has_process_wide_backpressure() {
-        assert_eq!(MAX_CONCURRENT_RENDERS, 64);
+    #[tokio::test]
+    async fn render_concurrency_has_process_wide_backpressure() {
+        assert_eq!(RENDER_BUDGET, 16);
+        assert_eq!(OG_RENDER_UNITS, 4);
+        assert_eq!(
+            [64, 256, 257, 512, 513, 1024].map(render_units),
+            [1, 1, 2, 2, 4, 4]
+        );
+        let state = test_state();
+        let app = app_router(state.clone());
+        let large = state.render_slots.try_acquire_many(13).unwrap();
+        let og = "/og.png?id=demo-42&tenant=public&kind=cat";
+        for path in [avatar_url_at_size(1024).as_str(), og] {
+            let response = get_image(&app, path, None).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store, max-age=0"
+            );
+        }
+        let medium = state.render_slots.try_acquire_many(2).unwrap();
+        assert_eq!(
+            get_image(&app, &avatar_url_at_size(512), None)
+                .await
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            get_image(&app, &default_avatar_url(), None).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(state.render_slots.available_permits(), 1);
+        drop((medium, large));
+        assert_eq!(get_image(&app, og, None).await.status(), StatusCode::OK);
+        assert_eq!(state.render_slots.available_permits(), RENDER_BUDGET);
+    }
 
+    #[test]
+    fn blocking_tasks_hold_permits_until_render_completion() {
         let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
         let generate_source = source
             .split("async fn generate_avatar_asset(")
@@ -4593,9 +4763,7 @@ mod tests {
             .and_then(|after_name| after_name.split("enum OgPngError").next())
             .expect("og_png source should be present");
 
-        assert!(generate_source.contains("try_acquire_owned()"));
         assert!(generate_source.contains("let _render_permit = render_permit;"));
-        assert!(og_source.contains("try_acquire_owned()"));
         assert!(og_source.contains("let _render_permit = render_permit;"));
     }
 
@@ -5344,6 +5512,9 @@ mod tests {
                 "{}",
                 locale.locale_id
             );
+            let quota = language.t_attr("preview.rate_limit", "");
+            assert!(!quota.trim().is_empty(), "{}", locale.locale_id);
+            assert!(page.contains(&format!(r#"<span role="alert">{quota}</span>"#)));
             let notice = language.t("pages.privacy.logging_text", "");
             assert!(notice.contains("Cloudflare"), "{}", locale.locale_id);
             let policy = render_privacy_html(&nonce, false, language);
@@ -5414,6 +5585,11 @@ mod tests {
             AvatarKind::ALL.len()
         );
         assert!(html.contains(&format!(r#"data-page-size="{PRESET_PAGE_SIZE}""#)));
+        assert!(html.contains(&format!(
+            r#"data-request-limit="{}" data-window-seconds="{}""#,
+            RateLimitRoute::Avatar.limit(),
+            RATE_LIMIT_WINDOW.as_secs()
+        )));
         assert!(html.contains(&format!(r#"data-max-bytes="{MAX_ID_BYTES}""#)));
         assert!(html.contains(&format!(
             r#"data-namespace-limit="{MAX_NAMESPACE_COMPONENT_BYTES}""#
@@ -5442,6 +5618,12 @@ mod tests {
     fn public_references_match_the_demo_and_renderer() {
         let api = openapi_document();
         assert_eq!(api["info"]["version"], env!("CARGO_PKG_VERSION"));
+        for route in api["paths"].as_object().unwrap().values() {
+            for status in ["429", "503"] {
+                let headers = &route["get"]["responses"][status]["headers"];
+                assert_eq!(headers["Retry-After"]["schema"]["minimum"], 1);
+            }
+        }
         let parameters = api["paths"][AVATAR_ENDPOINT]["get"]["parameters"]
             .as_array()
             .unwrap();
@@ -5511,7 +5693,7 @@ mod tests {
     }
 
     #[test]
-    fn og_png_handler_applies_avatar_rate_limits() {
+    fn og_png_handler_offloads_rendering() {
         let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
         let handler = source
             .split("async fn og_png(")
@@ -5519,8 +5701,6 @@ mod tests {
             .and_then(|after_name| after_name.split("enum OgPngError").next())
             .expect("og_png handler should be present");
 
-        assert!(handler.contains("enforce_limits("));
-        assert!(handler.contains("RateLimitRoute::OgImage"));
         assert!(handler.contains("validate_identity(&title_id)"));
         assert!(handler.contains("tokio::task::spawn_blocking"));
         assert!(handler.contains("build_og_png_bytes("));
@@ -5558,46 +5738,144 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_avatar_routes_return_the_same_cacheable_webp() {
-        let app = app_router(test_state());
+    async fn avatar_aliases_redirect_before_rendering() {
+        let state = test_state();
+        let app = app_router(state.clone());
+        let _busy = state
+            .render_slots
+            .try_acquire_many(RENDER_BUDGET as u32)
+            .unwrap();
         let canonical = default_avatar_url();
-        let mut first = None;
         for path in [
-            canonical.as_str(),
+            AVATAR_ENDPOINT,
             "/v1/avatar.webp?id=cat%40hashavatar.app&style_version=v2-alpha5",
+            "/v1/avatar.webp?kind=CAT&id=%20cat@hashavatar.app%20&tenant=public",
+            "/v1/avatar.webp?format=WEBP&size=0256&algorithm=SHA512",
             "/v1/avatar?id=cat%40hashavatar.app",
-            "/avatar/cat/cat%40hashavatar.app/webp",
+            "/avatar/CAT/%20cat%40hashavatar.app%20/WEBP",
         ] {
-            let response = get_image(&app, path, None).await;
-            assert_eq!(response.status(), StatusCode::OK, "{path}");
-            let headers = response.headers();
-            assert_eq!(headers[header::CONTENT_TYPE], "image/webp");
-            assert_eq!(
-                headers[header::CACHE_CONTROL],
-                "public, max-age=86400, s-maxage=31536000, immutable"
-            );
-            for name in ["cdn-cache-control", "cloudflare-cdn-cache-control"] {
-                assert_eq!(headers[name], "public, max-age=31536000, immutable");
+            for method in ["GET", "HEAD"] {
+                let response = request_image(&app, method, path, Some("*")).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::PERMANENT_REDIRECT,
+                    "{method} {path}"
+                );
+                let headers = response.headers();
+                assert_eq!(headers[header::LOCATION], canonical);
+                assert_eq!(headers[header::CACHE_CONTROL], "no-store, max-age=0");
+                assert_eq!(headers["cross-origin-resource-policy"], "cross-origin");
+                assert!(!headers.contains_key(header::ETAG));
+                assert!(!headers.contains_key("cloudflare-cdn-cache-control"));
+                assert!(response_text(response).await.is_empty());
             }
-            assert_eq!(headers["cross-origin-resource-policy"], "cross-origin");
-            assert!(!headers.contains_key(header::SET_COOKIE));
-            let tag = headers[header::ETAG].clone();
-            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        }
+        assert_eq!(state.metrics.snapshot().avatar_rendered_total, 0);
+    }
+
+    #[tokio::test]
+    async fn canonical_avatar_preserves_identity_namespace_and_effective_style() {
+        let app = app_router(test_state());
+        for alias in [
+            "/v1/avatar.webp?id=%20User%2b+%E6%9D%B1%E4%BA%AC%26%3D%23%20&tenant=Team_1&style_version=Brand-2&kind=Wizard&background=STARRY&accessory=HAT&color=gold&expression=happy&shape=circle&size=384",
+            "/v1/avatar?id=layer-free&kind=planet&expression=happy&accessory=glasses",
+        ] {
+            let parse = |path: &str| {
+                let Query(query) =
+                    Query::<AvatarQuery>::try_from_uri(&path.parse().unwrap()).unwrap();
+                AvatarRequest::from_query(query).unwrap()
+            };
+            let original = parse(alias);
+            let response = get_image(&app, alias, None).await;
+            assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+            let destination = response.headers()[header::LOCATION].to_str().unwrap();
+            let normalized = parse(destination);
+            assert_eq!(destination, normalized.canonical_url());
+            assert_eq!(normalized.identity, original.identity);
+            assert_eq!(normalized.namespace_tenant, original.namespace_tenant);
+            assert_eq!(normalized.namespace_style, original.namespace_style);
+            assert_eq!(normalized.size, original.size);
+            assert_eq!(normalized.accessory, original.effective_accessory());
+            assert_eq!(normalized.expression, original.effective_expression());
+            let image = get_image(&app, destination, None).await;
+            assert_eq!(image.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(image.into_body(), 1 << 20)
                 .await
                 .unwrap();
-            assert_eq!(tag, etag_for(&body));
-            assert_eq!(&body, first.get_or_insert_with(|| body.clone()));
+            assert_eq!(
+                bytes.as_ref(),
+                build_avatar_asset(&original).unwrap().bytes()
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn open_graph_aliases_redirect_to_one_renderable_url() {
+        let state = test_state();
+        let app = app_router(state.clone());
+        let busy = state
+            .render_slots
+            .try_acquire_many(RENDER_BUDGET as u32)
+            .unwrap();
+        let canonical = "/og.png?id=demo-42&tenant=Team_1&kind=wizard&style_version=Brand-2";
+        for method in ["GET", "HEAD"] {
+            let response = request_image(
+                &app,
+                method,
+                "/og.png?kind=Wizard&style_version=Brand-2&tenant=Team_1&id=+demo-42+",
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+            assert_eq!(response.headers()[header::LOCATION], canonical);
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store, max-age=0"
+            );
+        }
+        drop(busy);
+        let image = get_image(&app, canonical, None).await;
+        assert_eq!(image.status(), StatusCode::OK);
+        assert_eq!(image.headers()[header::CONTENT_TYPE], "image/png");
+    }
+
+    #[tokio::test]
+    async fn canonical_avatar_is_cacheable_and_supports_head() {
+        let app = app_router(test_state());
+        let canonical = default_avatar_url();
+        let response = get_image(&app, &canonical, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert_eq!(headers[header::CONTENT_TYPE], "image/webp");
+        assert_eq!(
+            headers[header::CACHE_CONTROL],
+            "public, max-age=86400, s-maxage=31536000, immutable"
+        );
+        for name in ["cdn-cache-control", "cloudflare-cdn-cache-control"] {
+            assert_eq!(headers[name], "public, max-age=31536000, immutable");
+        }
+        assert_eq!(headers["cross-origin-resource-policy"], "cross-origin");
+        assert!(!headers.contains_key(header::SET_COOKIE));
+        let tag = headers[header::ETAG].clone();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(tag, etag_for(&body));
+        let head = request_image(&app, "HEAD", &canonical, None).await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()[header::ETAG], tag);
+        assert!(response_text(head).await.is_empty());
     }
 
     #[tokio::test]
     async fn avatar_revalidation_matches_only_the_current_representation() {
         let app = app_router(test_state());
-        let response = get_image(&app, AVATAR_ENDPOINT, None).await;
+        let canonical = default_avatar_url();
+        let response = get_image(&app, &canonical, None).await;
         let tag = response.headers()[header::ETAG].to_str().unwrap();
         let list = format!("\"unrelated\", W/{tag}");
         for validator in [tag, &list, "*"] {
-            let cached = get_image(&app, AVATAR_ENDPOINT, Some(validator)).await;
+            let cached = get_image(&app, &canonical, Some(validator)).await;
             assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
             for name in [
                 header::ETAG,
@@ -5609,7 +5887,7 @@ mod tests {
             }
             assert!(response_text(cached).await.is_empty());
         }
-        let changed = get_image(&app, "/v1/avatar.webp?size=128", Some(tag)).await;
+        let changed = get_image(&app, &avatar_url_at_size(128), Some(tag)).await;
         assert_eq!(changed.status(), StatusCode::OK);
         assert_ne!(changed.headers()[header::ETAG], tag);
     }
@@ -5622,6 +5900,8 @@ mod tests {
             ("/v1/avatar/link", StatusCode::NOT_FOUND),
             ("/v1/avatar?persist=true", StatusCode::BAD_REQUEST),
             ("/v1/avatar.webp?redirect=true", StatusCode::BAD_REQUEST),
+            ("/v1/avatar?persist=false", StatusCode::BAD_REQUEST),
+            ("/v1/avatar.webp?size=64&size=128", StatusCode::BAD_REQUEST),
             ("/v1/avatar.webp?size=bad", StatusCode::BAD_REQUEST),
             ("/v1/avatar.webp?size=1", StatusCode::BAD_REQUEST),
         ] {
@@ -5636,16 +5916,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_avatar_aliases_share_one_rate_limit() {
+    async fn unsupported_image_options_get_static_errors() {
         let state = test_state();
+        let app = app_router(state.clone());
+        for (path, message) in [
+            ("/v1/avatar?id=example&extra=1", "invalid avatar query"),
+            ("/v1/avatar.webp?extra=1", "invalid avatar query"),
+            (
+                "/avatar/cat/example/webp?extra=1",
+                "avatar path does not accept query parameters",
+            ),
+            ("/og.png?extra=1", "invalid Open Graph image query"),
+        ] {
+            let response = get_image(&app, path, None).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store, max-age=0"
+            );
+            assert_eq!(response_text(response).await, message);
+        }
+        assert_eq!(state.metrics.snapshot().avatar_rendered_total, 0);
+    }
+
+    async fn leave_one_request(state: &AppState, route: RateLimitRoute) {
         let headers = HeaderMap::new();
-        let route = RateLimitRoute::Avatar;
-        for _ in 0..route.limit() {
-            enforce_limits(&state, &headers, IpAddr::from([127, 0, 0, 1]), route)
+        for _ in 1..route.limit() {
+            enforce_limits(state, &headers, IpAddr::from([127, 0, 0, 1]), route)
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn public_avatar_aliases_share_one_rate_limit() {
+        let state = test_state();
+        leave_one_request(&state, RateLimitRoute::Avatar).await;
         let app = app_router(state);
+        assert_eq!(
+            get_image(&app, &default_avatar_url(), None).await.status(),
+            StatusCode::OK
+        );
         for path in [AVATAR_ENDPOINT, "/v1/avatar", "/avatar/cat/example/webp"] {
             let response = get_image(&app, path, None).await;
             assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -5653,6 +5964,91 @@ mod tests {
                 response.headers()[header::CACHE_CONTROL],
                 "no-store, max-age=0"
             );
+        }
+        assert_eq!(
+            get_image(&app, "/og.png?id=demo-42&tenant=public&kind=cat", None)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn forwarded_visitors_have_independent_image_quotas() {
+        let state = AppState {
+            trusted_proxies: TrustedProxies::parse("10.89.42.10").unwrap(),
+            rate_limiter: RateLimiter::default(),
+            ..test_state()
+        };
+        let route = RateLimitRoute::Avatar;
+        let key = rate_limit_key(route, "192.168.10.31");
+        for _ in 1..route.limit() {
+            state
+                .rate_limiter
+                .check(key.clone(), route.limit())
+                .await
+                .unwrap();
+        }
+        let app = app_router(state);
+        for (method, client, status) in [
+            ("HEAD", "192.168.10.31", StatusCode::OK),
+            ("GET", "192.168.10.31", StatusCode::TOO_MANY_REQUESTS),
+            ("GET", "192.168.10.32", StatusCode::OK),
+            ("HEAD", "192.168.10.31", StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let request = Request::builder()
+                .uri(default_avatar_url())
+                .method(method)
+                .extension(ConnectInfo(SocketAddr::from(([10, 89, 42, 10], 8080))))
+                .header("x-forwarded-for", client)
+                .header("x-real-ip", client)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status, "{method} {client}");
+        }
+    }
+
+    #[tokio::test]
+    async fn image_rate_limits_run_before_extraction_and_validation() {
+        for (route, invalid, valid) in [
+            (
+                RateLimitRoute::Avatar,
+                "/v1/avatar.webp?size=bad",
+                AVATAR_ENDPOINT,
+            ),
+            (RateLimitRoute::Avatar, "/v1/avatar?size=1", AVATAR_ENDPOINT),
+            (
+                RateLimitRoute::Avatar,
+                "/avatar/cat/%FF/webp",
+                AVATAR_ENDPOINT,
+            ),
+            (
+                RateLimitRoute::Avatar,
+                "/avatar/cat/example/png",
+                AVATAR_ENDPOINT,
+            ),
+            (RateLimitRoute::OgImage, "/og.png?id=a&id=b", "/og.png"),
+            (RateLimitRoute::OgImage, "/og.png?tenant=.", "/og.png"),
+        ] {
+            let state = test_state();
+            leave_one_request(&state, route).await;
+            let app = app_router(state.clone());
+            assert_eq!(
+                get_image(&app, invalid, None).await.status(),
+                StatusCode::BAD_REQUEST,
+                "{invalid}"
+            );
+            for path in [valid, invalid] {
+                let response = get_image(&app, path, None).await;
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+                assert!(response.headers().contains_key(header::RETRY_AFTER));
+                assert_eq!(
+                    response.headers()[header::CACHE_CONTROL],
+                    "no-store, max-age=0"
+                );
+            }
+            assert_eq!(state.metrics.snapshot().avatar_rendered_total, 0);
         }
     }
 
@@ -5768,6 +6164,28 @@ mod tests {
     }
 
     #[test]
+    fn client_ip_stops_at_private_or_malformed_hops_across_header_lines() {
+        let peer = IpAddr::from([10, 89, 42, 10]);
+        let trusted = TrustedProxies::parse("10.89.42.0/24").unwrap();
+        for (chain, expected) in [
+            ("192.168.10.1, 10.89.42.2", "192.168.10.1"),
+            ("::ffff:172.16.0.5", "172.16.0.5"),
+            ("fd00:1:2:3::7", "fd00:1:2:3::/64"),
+            ("invalid, 10.89.42.2", "10.89.42.10"),
+            ("8.8.8.8, , 10.89.42.2", "10.89.42.10"),
+            ("10.89.42.2", "8.8.8.8"),
+            ("1.1.1.1, 10.89.42.2", "1.1.1.1"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("cf-connecting-ip", HeaderValue::from_static("8.8.4.4"));
+            headers.insert("x-real-ip", HeaderValue::from_static("8.8.4.4"));
+            headers.append("x-forwarded-for", HeaderValue::from_static("8.8.8.8"));
+            headers.append("x-forwarded-for", HeaderValue::from_static(chain));
+            assert_eq!(client_ip(&headers, peer, &trusted), expected, "{chain}");
+        }
+    }
+
+    #[test]
     fn client_ip_rejects_reserved_forwarded_addresses_from_trusted_proxies() {
         let trusted_proxies = TrustedProxies::parse("10.89.42.0/24").expect("trusted proxy CIDR");
         let peer_ip = IpAddr::from([10, 89, 42, 10]);
@@ -5816,8 +6234,6 @@ mod tests {
             size: None,
             tenant: None,
             style_version: None,
-            persist: None,
-            redirect: None,
         })
         .expect_err("invalid algorithm should be rejected");
 
@@ -5832,14 +6248,13 @@ mod tests {
         let state = test_state();
         let response = og_png(
             State(state),
-            ConnectInfo("127.0.0.1:8080".parse().expect("peer address")),
-            HeaderMap::new(),
-            Query(OgQuery {
+            Uri::from_static("/og.png"),
+            Ok(Query(OgQuery {
                 id: Some(DEFAULT_ID.to_string()),
                 tenant: Some(reflected.to_string()),
                 style_version: Some(DEFAULT_NAMESPACE_STYLE.to_string()),
                 kind: None,
-            }),
+            })),
         )
         .await;
 
@@ -5856,14 +6271,13 @@ mod tests {
         let state = test_state();
         let response = og_png(
             State(state),
-            ConnectInfo("127.0.0.1:8080".parse().expect("peer address")),
-            HeaderMap::new(),
-            Query(OgQuery {
+            Uri::from_static("/og.png"),
+            Ok(Query(OgQuery {
                 id: Some("x".repeat(MAX_ID_BYTES + 1)),
                 tenant: None,
                 style_version: None,
                 kind: None,
-            }),
+            })),
         )
         .await;
 
@@ -6061,8 +6475,6 @@ mod tests {
             size: None,
             tenant: None,
             style_version: None,
-            persist: None,
-            redirect: None,
         })
         .expect_err("non-sha512 algorithm should be rejected");
 
@@ -6084,8 +6496,6 @@ mod tests {
             size: None,
             tenant: None,
             style_version: None,
-            persist: None,
-            redirect: None,
         })
         .expect_err("non-webp format should be rejected");
 
@@ -6165,8 +6575,6 @@ mod tests {
             size: Some(MAX_SIZE + 1),
             tenant: None,
             style_version: None,
-            persist: None,
-            redirect: None,
         })
         .expect_err("oversized request should be rejected during request validation");
 

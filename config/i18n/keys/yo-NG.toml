@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Ìbéèrè àwòrán aṣojú ti pọ̀ jù. Àwọn àwòkọ́ṣe yóò tún bẹ̀rẹ̀ fúnra wọn."
 api = "API"
 cache = "Cache"
 cache_text = "long cache headers tó bá Cloudflare mu"

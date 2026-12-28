@@ -37,6 +37,7 @@ direct_url = "URL Ya Moja Kwa Moja"
 machine_readable_api = "API Inayosomwa Na Mashine"
 
 [preview]
+rate_limit = "Maombi ya picha za wasifu ni mengi sana. Muhtasari utaendelea kiotomatiki."
 api = "API"
 cache = "Cache"
 cache_text = "cache headers ndefu zinazofaa kwa Cloudflare"

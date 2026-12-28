@@ -37,6 +37,7 @@ direct_url = "Tiešais URL"
 machine_readable_api = "Mašīnlasāms API"
 
 [preview]
+rate_limit = "Pārāk daudz avatāru pieprasījumu. Priekšskatījumi tiks automātiski atsākti."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare draudzīgas garas cache headers"

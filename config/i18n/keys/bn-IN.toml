@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-readable API"
 
 [preview]
+rate_limit = "অবতারের জন্য অনেক বেশি অনুরোধ এসেছে। প্রিভিউ নিজে থেকেই আবার চালু হবে।"
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare-friendly long cache headers"

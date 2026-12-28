@@ -69,7 +69,10 @@ test("generate, copy, download and embed a public avatar", { timeout: 45000 }, a
   });
   page.on("request", req => {
     const path = new URL(req.url()).pathname;
-    if (path === "/v1/avatar.webp") images.push(req.url());
+    if (path === "/v1/avatar.webp") {
+      if (req.redirectedFrom()) errors.push("generator requested a noncanonical image");
+      images.push(req.url());
+    }
   });
   for (let i = 0; i < 50; i++) {
     if (await fetch(base + "/healthz").then(r => r.ok, () => false)) break;
@@ -120,6 +123,10 @@ test("generate, copy, download and embed a public avatar", { timeout: 45000 }, a
   assert.equal(direct.searchParams.get("expression"), "happy");
   assert.equal(await dog.getAttribute("aria-pressed"), "true");
   assert.equal(await dog.evaluate(el => el === document.activeElement), true);
+  await page.waitForFunction(href => {
+    const img = document.querySelector("#avatar-preview");
+    return img.src === href && img.complete && img.naturalWidth === 512;
+  }, direct.href);
   assert.equal(await preview.getAttribute("src"), direct.pathname + direct.search);
   assert.equal(await page.locator("#download-button").evaluate(el => el.href), direct.href);
   assert.equal(await page.locator("#open-button").evaluate(el => el.href), direct.href);
@@ -130,8 +137,12 @@ test("generate, copy, download and embed a public avatar", { timeout: 45000 }, a
   const file = await downloaded;
   assert.equal(file.suggestedFilename(), "hashavatar-dog.webp");
   const response = await fetch(direct);
+  assert.equal(response.redirected, false);
   assert.equal(response.headers.get("content-type"), "image/webp");
-  assert.deepEqual(await readFile(await file.path()), Buffer.from(await response.arrayBuffer()));
+  const downloadedBytes = await readFile(await file.path());
+  assert.deepEqual(downloadedBytes, Buffer.from(await response.arrayBuffer()));
+  const displayed = await preview.evaluate(img => img.currentSrc);
+  assert.equal(displayed, "data:image/webp;base64," + downloadedBytes.toString("base64"));
 
   const opened = page.context().waitForEvent("page");
   await page.click("#open-button");
@@ -148,6 +159,11 @@ test("generate, copy, download and embed a public avatar", { timeout: 45000 }, a
     await img.decode();
     return img.naturalWidth;
   }, direct.href), 512);
+  assert.equal(await embedded.locator("img").evaluate(async (img, base) => {
+    img.src = base + "/avatar/cat/demo-42/webp";
+    await img.decode();
+    return img.naturalWidth;
+  }, base), 256);
   await embedded.close();
 
   await page.selectOption("#kind", "planet");
@@ -185,9 +201,14 @@ test("generate, copy, download and embed a public avatar", { timeout: 45000 }, a
     const renders = async () => (await (await fetch("/metrics")).json()).avatar_rendered_total;
     const initial = await renders();
     const deltas = [];
-    for (const size of [180, 180, 240, 180]) {
+    for (const path of [
+      "/v1/avatar.webp?id=cache-check&size=180",
+      "/v1/avatar.webp?size=180&kind=CAT&id=%20cache-check%20",
+      "/v1/avatar.webp?id=cache-check&size=240",
+      "/v1/avatar?tenant=public&id=cache-check&size=180",
+    ]) {
       const img = new Image();
-      img.src = "/v1/avatar.webp?id=cache-check&size=" + size;
+      img.src = path;
       await img.decode();
       deltas.push([img.naturalWidth, (await renders()) - initial]);
     }
@@ -234,4 +255,133 @@ test("generate, copy, download and embed a public avatar", { timeout: 45000 }, a
     assert.equal(await page.locator(".language-switcher summary:focus").count(), 1);
   }
   assert.deepEqual(errors, []);
+
+  await t.test("Wizard edits, quota countdown and automatic recovery", async t => {
+    const editor = await browser.newPage({ viewport: { width: 1366, height: 960 } });
+    t.after(() => editor.close());
+    editor.setDefaultTimeout(7500);
+    const requests = [];
+    const failures = [];
+    editor.on("pageerror", error => failures.push(error.message));
+    let responseStatus = 200;
+    await editor.route("**/v1/avatar.webp?*", route => {
+      requests.push(new URL(route.request().url()).searchParams);
+      if (responseStatus === 200) return route.continue();
+      return route.fulfill({ status: responseStatus, headers: { "Retry-After": "2" } });
+    });
+    await editor.goto(base, { waitUntil: "networkidle" });
+    const banner = editor.locator("#rate-limit-notice");
+    const retry = editor.locator("#retry-preview");
+    const lastImages = () => editor.locator("#avatar-preview, .example-card img").evaluateAll(
+      images => images.map(img => [img.src, img.naturalWidth]));
+    await editor.selectOption("#kind", "wizard");
+    await editor.waitForFunction(() => document.querySelector("#avatar-preview").src.includes("kind=wizard"));
+    // Let several changes reach the preview, but not a full gallery per change.
+    const start = requests.length;
+    for (const background of ["grid", "checkerboard", "starry", "ocean"]) {
+      await editor.selectOption("#background", background);
+      await editor.waitForFunction(value => {
+        const img = document.querySelector("#avatar-preview");
+        return new URL(img.src).searchParams.get("background") === value;
+      }, background);
+      await delay(175);
+    }
+    await editor.waitForFunction(() => [...document.querySelectorAll(".example-card img")].every(
+      img => img.naturalWidth === 160 && img.src.includes("background=ocean")));
+    assert.equal(requests.length - start, 4 + 12);
+    const working = await lastImages();
+    assert.equal(working.length, 13);
+    responseStatus = 429;
+    await editor.selectOption("#shape", "circle");
+    await banner.waitFor();
+    assert.equal(await editor.textContent("#retry-countdown"), "00:02");
+    assert.equal(await retry.isVisible(), false);
+    assert.equal(await editor.isEnabled("#copy-button"), true);
+    assert.equal(await editor.getAttribute("#download-button", "href"), null);
+    assert.equal(await editor.getAttribute("#open-button", "href"), null);
+    const stopped = requests.length;
+    await editor.fill("#identity", "new-wizard");
+    await editor.selectOption("#size", "512");
+    const finalUrl = await editor.textContent("#avatar-url");
+    assert.equal(new URL(finalUrl).searchParams.get("id"), "new-wizard");
+    await editor.waitForFunction(() => document.querySelector("#retry-countdown").textContent === "00:01");
+    assert.deepEqual(await lastImages(), working);
+    assert.equal(requests.length, stopped);
+    responseStatus = 200;
+    await banner.waitFor({ state: "hidden" });
+    await editor.waitForFunction(href => {
+      const img = document.querySelector("#avatar-preview");
+      return img.naturalWidth === 512 && img.src === href &&
+        [...document.querySelectorAll(".example-card img")].every(card =>
+          card.naturalWidth === 160 && card.src.includes("id=new-wizard") && card.src.includes("shape=circle"));
+    }, finalUrl);
+    assert.equal(requests.length - stopped, 13);
+    assert.equal(requests[stopped].get("kind"), "wizard");
+    assert.equal(requests[stopped].get("size"), "512");
+    assert.equal(await editor.locator("#download-button").evaluate(el => el.href), finalUrl);
+    assert.equal(await editor.locator("#open-button").evaluate(el => el.href), finalUrl);
+    assert.deepEqual(failures, []);
+  });
+
+  await t.test("a first-load quota stops the gallery and keeps a readable mobile timer", async t => {
+    const mobile = await browser.newPage({ viewport: { width: 320, height: 680 } });
+    t.after(() => mobile.close());
+    mobile.setDefaultTimeout(5000);
+    let requested = 0;
+    await mobile.route("**/v1/avatar.webp?*", route => {
+      requested++;
+      return route.fulfill({ status: 429, headers: { "Retry-After": "65" } });
+    });
+    await mobile.goto(base + "/ar/");
+    const banner = mobile.locator("#rate-limit-notice");
+    await banner.waitFor();
+    assert.match(await banner.textContent(), /[\u0600-\u06ff]/);
+    assert.match(await mobile.textContent("#retry-countdown"), /^01:0[45]$/);
+    assert.equal(await mobile.getAttribute("#retry-countdown", "dir"), "ltr");
+    await mobile.locator("#example-grid").scrollIntoViewIfNeeded();
+    const box = await banner.boundingBox();
+    assert(box.x >= 0 && box.x + box.width <= 320 && box.y >= 0 && box.y < 680);
+    assert.equal(await mobile.locator(".example-card img:visible").count(), 0);
+    assert.equal(await mobile.locator(".example-title:visible").count(), 12);
+    assert.equal(await mobile.isVisible("#retry-preview"), false);
+    assert.equal(requested, 1);
+  });
+
+  await t.test("only 429 pauses the editor, including a limit reached by thumbnails", async t => {
+    const editor = await browser.newPage({ viewport: { width: 1366, height: 960 } });
+    t.after(() => editor.close());
+    editor.setDefaultTimeout(6000);
+    const banner = editor.locator("#rate-limit-notice");
+    const retry = editor.locator("#retry-preview");
+    const preview = editor.locator("#avatar-preview");
+    const cards = editor.locator(".example-card img");
+    await editor.goto(base, { waitUntil: "networkidle" });
+    const initial = await preview.getAttribute("src");
+    await editor.route("**/v1/avatar.webp?*", route => route.fulfill({
+      status: 503, headers: { "Retry-After": "1" },
+    }), { times: 1 });
+    await editor.selectOption("#kind", "wizard");
+    await retry.waitFor();
+    assert.equal(await banner.isVisible(), false);
+    assert.equal(await preview.getAttribute("src"), initial);
+    await retry.click();
+    await editor.waitForFunction(() => document.querySelector("#avatar-preview").src.includes("kind=wizard"));
+    const original = await cards.evaluateAll(images => images.map(img => img.src));
+    let blocked = true;
+    await editor.route("**/v1/avatar.webp?*", route => {
+      if (blocked && new URL(route.request().url()).searchParams.get("size") === "160") {
+        return route.fulfill({ status: 429, headers: { "Retry-After": "1" } });
+      }
+      return route.continue();
+    });
+    await editor.selectOption("#background", "grid");
+    await banner.waitFor();
+    assert.match(await preview.getAttribute("src"), /background=grid/);
+    assert.deepEqual(await cards.evaluateAll(images => images.map(img => img.src)), original);
+    assert.equal(await retry.isVisible(), false);
+    blocked = false;
+    await banner.waitFor({ state: "hidden" });
+    await editor.waitForFunction(() => [...document.querySelectorAll(".example-card img")].every(
+      img => img.naturalWidth === 160 && img.src.includes("background=grid")));
+  });
 });

@@ -37,6 +37,7 @@ direct_url = "Прямий URL"
 machine_readable_api = "Машинозчитуваний API"
 
 [preview]
+rate_limit = "Забагато запитів на аватари. Попередній перегляд відновиться автоматично."
 api = "API"
 cache = "Кеш"
 cache_text = "довгострокові cache headers, дружні до Cloudflare"

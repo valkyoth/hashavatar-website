@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "ಅವತಾರಕ್ಕಾಗಿ ತುಂಬಾ ವಿನಂತಿಗಳು ಬಂದಿವೆ. ಪೂರ್ವವೀಕ್ಷಣೆಗಳು ಸ್ವಯಂಚಾಲಿತವಾಗಿ ಪುನರಾರಂಭವಾಗುತ್ತವೆ."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare ಗೆ ಹೊಂದುವ long cache headers"

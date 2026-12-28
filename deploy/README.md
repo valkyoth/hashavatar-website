@@ -44,8 +44,10 @@ returns 502 for normal pages and larger images even when health checks pass.
 ## Image Caching
 
 The app renders public images on demand. No database, S3 credentials, GPU or
-image volume is required. The Fluxheim cache is off in this example. For Cloudflare, follow
-the [cache setup and verification guide](../CLOUDFLARE.md). Keep the entire
+image volume is required. The Fluxheim cache is off in this example. For Cloudflare,
+use the [authenticated origin profile](../CLOUDFLARE.md#origin-and-visitor-addresses)
+before setting up caching. The direct profile ignores incoming IP headers;
+behind a CDN that makes visitors share the edge server's quota. Keep the entire
 query string in the cache key and keep HTML and errors out of shared caches.
 Use non-sensitive identifiers because image URLs may be cached or logged.
 
@@ -70,6 +72,9 @@ Images served by the CDN do not increment the origin render counter.
 
 - `podman-compose.yml`: starts the app and Fluxheim gateway.
 - `fluxheim.toml`: Fluxheim listener, TLS, redirect, and proxy config.
+- `podman-compose.cloudflare.yml` and `fluxheim.cloudflare.toml`: optional
+  authenticated Cloudflare origin configuration.
+- `check-cloudflare-ips.py`: read-only IPv4 and IPv6 range comparison.
 - `check-origin.sh`: checks full responses through the local HTTPS listener.
 - `tls/`: create this locally for the certificate files. It is intentionally
   not committed.
@@ -97,6 +102,10 @@ can be used. This example does not request certificates automatically.
 
 ## Start
 
+These commands are for **direct traffic**. Behind Cloudflare, follow the
+[two-file startup procedure](../CLOUDFLARE.md#origin-and-visitor-addresses)
+instead. Use the same Compose files for updates to retain client authentication.
+
 From the repository root:
 
 ```bash
@@ -120,16 +129,22 @@ deploy/check-origin.sh
 
 Run [the check](check-origin.sh) from the repository root on the server.
 It connects directly to Fluxheim on loopback with the `hashavatar.app` TLS
-hostname. It expects HTTP 200 and the right content type for health, the
-homepage, OpenAPI, the social preview and a 1024 px avatar. For an origin-only
+hostname. It verifies a legacy avatar URL redirects to the canonical WebP,
+then checks for HTTP 200 and the right content type on the final 1024 px
+image, health, homepage, OpenAPI and the social preview. For an origin-only
 CA, set `CURL_CA_BUNDLE=/path/to/origin-ca.pem`. Pass the local HTTPS port as
 an argument when it is not 443. This does not test the CDN.
+
+In the Cloudflare profile, a check without a client certificate should fail.
+For a local test, use a separate short-lived client certificate issued by the
+dedicated origin-pull CA, stored outside the deployment directory:
+
+```bash
+ORIGIN_CLIENT_CERT=/secure/check.pem ORIGIN_CLIENT_KEY=/secure/check.key deploy/check-origin.sh
+```
 
 ## Update
 
 Before upgrading from 1.3, read the [migration guide](../VERSIONING.md).
-Select the new website release, then rebuild and restart the gateway stack:
-
-```bash
-podman compose -f deploy/podman-compose.yml up -d --build
-```
+Select the new website release, then repeat the [startup command](#start)
+for your profile and run the [origin check](#check).

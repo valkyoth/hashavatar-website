@@ -37,6 +37,7 @@ direct_url = "直接 URL"
 machine_readable_api = "机器可读 API"
 
 [preview]
+rate_limit = "头像请求过多，预览将自动恢复。"
 api = "API"
 cache = "缓存"
 cache_text = "适合 Cloudflare 的长期缓存头"

@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Gormod o geisiadau am afatarau. Bydd y rhagolygon yn ailddechrau’n awtomatig."
 api = "API"
 cache = "Cache"
 cache_text = "long cache headers sy'n addas i Cloudflare"

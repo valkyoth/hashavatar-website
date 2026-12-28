@@ -37,6 +37,7 @@ direct_url = "Άμεσο URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Πάρα πολλά αιτήματα για άβαταρ. Οι προεπισκοπήσεις θα συνεχιστούν αυτόματα."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare-friendly μεγάλα cache headers"

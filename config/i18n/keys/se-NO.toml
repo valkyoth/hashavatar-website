@@ -37,6 +37,7 @@ direct_url = "Njuolggu URL"
 machine_readable_api = "Mašiidnalohkahahtti API"
 
 [preview]
+rate_limit = "Menddo ollu bivdagat avatarain. Ovdačájeheapmi joatka automáhtalaččat."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare-ustitlaš guhkes cache headers"

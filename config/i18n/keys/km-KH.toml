@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "មានសំណើរូបតំណាងច្រើនពេក។ ការមើលជាមុននឹងបន្តដោយស្វ័យប្រវត្តិ។"
 api = "API"
 cache = "Cache"
 cache_text = "long cache headers ដែលសមស្របសម្រាប់ Cloudflare"

@@ -37,6 +37,7 @@ direct_url = "Otsene URL"
 machine_readable_api = "Masinloetav API"
 
 [preview]
+rate_limit = "Liiga palju avataripäringuid. Eelvaated jätkuvad automaatselt."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare-sõbralikud pikad cache headers"

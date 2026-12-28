@@ -37,6 +37,7 @@ direct_url = "URL مباشر"
 machine_readable_api = "API قابل للقراءة آليا"
 
 [preview]
+rate_limit = "طلبات الصور الرمزية كثيرة جدًا. ستُستأنف المعاينات تلقائيًا."
 api = "API"
 cache = "Cache"
 cache_text = "cache headers طويلة ومناسبة لـ Cloudflare"

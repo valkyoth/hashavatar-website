@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Awatar üçin aşa köp isleg iberildi. Öňünden syn awtomatik dowam eder."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare üçin laýyk long cache headers"

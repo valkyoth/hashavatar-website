@@ -70,7 +70,7 @@ if [ "$(cat "$TMP_DIR/health.json")" != '{"status":"ok"}' ]; then
 fi
 
 curl -sSf -D "$TMP_DIR/webp.headers" \
-    "http://127.0.0.1:$port/v1/avatar.webp?id=cat@hashavatar.app&algorithm=sha512&kind=cat&background=themed&accessory=glasses&color=gold&expression=happy&shape=circle&format=webp&size=256" \
+    "http://127.0.0.1:$port/v1/avatar.webp?id=cat%40hashavatar.app&tenant=public&algorithm=sha512&kind=cat&background=themed&accessory=glasses&color=gold&expression=happy&shape=circle&format=webp&size=256" \
     -o "$TMP_DIR/avatar.webp"
 grep -q '^RIFF' "$TMP_DIR/avatar.webp"
 grep -qi '^content-type: image/webp' "$TMP_DIR/webp.headers"
@@ -78,18 +78,18 @@ grep -qi '^cloudflare-cdn-cache-control: public, max-age=31536000' "$TMP_DIR/web
 grep -qi '^x-content-type-options: nosniff' "$TMP_DIR/webp.headers"
 
 curl -sSf -D "$TMP_DIR/og.headers" \
-    "http://127.0.0.1:$port/og.png?id=cat@hashavatar.app&kind=cat" \
+    "http://127.0.0.1:$port/og.png?id=cat%40hashavatar.app&tenant=public&kind=cat" \
     -o "$TMP_DIR/og.png"
 test -s "$TMP_DIR/og.png"
 grep -qi '^content-type: image/png' "$TMP_DIR/og.headers"
 grep -qi '^content-security-policy:' "$TMP_DIR/og.headers"
 
-curl -sSf \
+curl -sSfL --max-redirs 1 \
     "http://127.0.0.1:$port/v1/avatar?id=planet@hashavatar.app&algorithm=sha512&kind=planet&background=themed&accessory=glasses&color=gold&expression=happy&shape=circle&format=webp&size=256" \
     -o "$TMP_DIR/unsupported-accessory.webp"
 grep -q '^RIFF' "$TMP_DIR/unsupported-accessory.webp"
 
-curl -sSf \
+curl -sSfL --max-redirs 1 \
     "http://127.0.0.1:$port/v1/avatar?id=wizard@hashavatar.app&algorithm=sha512&kind=wizard&background=starry&color=deep-sea-blue&expression=cool&shape=squircle&format=webp&size=256" \
     -o "$TMP_DIR/starry-background.webp"
 grep -q '^RIFF' "$TMP_DIR/starry-background.webp"

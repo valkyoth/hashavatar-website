@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Napakaraming kahilingan para sa avatar. Awtomatikong magpapatuloy ang mga preview."
 api = "API"
 cache = "Cache"
 cache_text = "mahahabang cache headers na bagay sa Cloudflare"

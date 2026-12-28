@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Wisq talbiet għal avatars. Il-previżwalizzazzjonijiet se jkomplu awtomatikament."
 api = "API"
 cache = "Cache"
 cache_text = "long cache headers adattati għal Cloudflare"

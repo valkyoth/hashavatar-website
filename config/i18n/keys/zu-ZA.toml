@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Kunezicelo eziningi kakhulu zama-avatar. Ukubuka kuqala kuzoqhubeka ngokuzenzakalela."
 api = "API"
 cache = "Cache"
 cache_text = "long cache headers ezifanele i-Cloudflare"

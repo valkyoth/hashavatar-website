@@ -20,7 +20,7 @@ Only the reusable renderer is published to crates.io.
   [1.3 branch](https://github.com/valkyoth/hashavatar-website/tree/release/1.3)
   or a downloaded copy if you need the earlier artwork.
 - **Public images:** Use `/v1/avatar.webp` for new embeds. The previous image
-  routes still work, but `/v1/avatar/link`, signed redirects and S3 storage
+  routes redirect to that endpoint. `/v1/avatar/link`, signed redirects and S3 storage
   are gone. See [migration and URL stability](VERSIONING.md).
 - **Generator:** Try 31 families, 13 backgrounds, a palette, an accessory,
   an expression and a shape. The gallery follows your settings. Language
@@ -82,15 +82,18 @@ GET /v1/avatar.webp?id=demo-42&tenant=public&algorithm=sha512&kind=cat&backgroun
 For an HTML embed, use the complete URL and escape the query separators:
 
 ```html
-<img src="https://hashavatar.app/v1/avatar.webp?id=demo-42&amp;tenant=public&amp;kind=cat&amp;size=128"
+<img src="https://hashavatar.app/v1/avatar.webp?id=demo-42&amp;tenant=public&amp;algorithm=sha512&amp;kind=cat&amp;background=themed&amp;accessory=none&amp;color=default&amp;expression=default&amp;shape=square&amp;format=webp&amp;size=128"
      alt="Profile avatar" width="128" height="128">
 ```
 
-The previous `/v1/avatar` URL accepts the same rendering options. The demo
-uses the `.webp` extension for CDN cache eligibility. Keep all query parameters
-in the cache key, especially `id`, `tenant`, and `style_version`.
+The generator copies a canonical image URL. Shorthand links, equivalent
+spellings and the previous `/v1/avatar` route return a single `308` before
+rendering. Follow the `Location` header (for example, `curl -L`) or use the
+copied URL directly. Keep the entire query string in the CDN cache key.
+When using a custom `style_version`, append it after `size`.
 
-Important query parameters:
+Supported query parameters (use each at most once). Unknown or repeated fields
+return `400`. Do not add tracking parameters or cache busters to image URLs.
 
 | Parameter | Default | Notes |
 | --- | --- | --- |
@@ -126,8 +129,9 @@ GET /avatar/cat/demo-42/webp
 GET /avatar/fox/demo-42/webp
 ```
 
-Path requests use the default tenant, style version, themed background, default
-style layers, and `256` pixel size. Use the query route for custom settings.
+Path requests redirect to the WebP URL with the default tenant, style version, themed background, default
+style layers, and `256` pixel size. They do not accept query parameters.
+Use the query route for custom settings.
 All image routes accept `GET` and `HEAD`.
 
 ### HTTP Responses
@@ -136,11 +140,12 @@ All image routes accept `GET` and `HEAD`.
 | --- | --- |
 | `200` | WebP image, or headers only for `HEAD`. |
 | `304` | The supplied `If-None-Match` matches the current ETag. |
+| `308` | Equivalent URL. Follow the same-origin `Location` to the canonical image. |
 | `400` | Invalid identity, namespace or options. |
 | `408` | Generation timed out. |
-| `429` | Client quota reached. Respect `Retry-After`. |
+| `429` | Client quota reached. Wait the number of seconds in `Retry-After` before retrying. |
 | `500` | Internal error. |
-| `503` | No free render slot. Retry later. |
+| `503` | Not enough render capacity. Wait for `Retry-After` before retrying. |
 
 ## Limits
 
@@ -155,9 +160,21 @@ All image routes accept `GET` and `HEAD`.
 | Rate-limit buckets | `65,536` |
 | Avatar render timeout | `3s` |
 | Open Graph render timeout | `9s` |
-| Concurrent render slots, shared with Open Graph | `64` |
-| Avatar requests per origin client per minute, across all image URLs | `240` |
+| Render budget per process, shared with Open Graph | `16` units |
+| Avatar requests per origin client per minute, across all WebP routes | `240` |
 | Open Graph requests per origin client per minute | `60` |
+
+Each matched image request counts once, before parsing or validation.
+If both a redirect and its destination reach the origin, they count separately.
+Avatars up to 256 px use one unit, 257-512 px use two, and larger avatars
+and Open Graph images use four each. A render holds its units until it finishes,
+even if the client disconnects or times out.
+
+The generator prioritizes the main preview and waits for edits to settle before
+loading the visible presets. If a preview or preset receives `429`, a countdown
+shows how long to wait. The last successful images stay visible. You can still
+edit the settings and copy the new URL. Download and Open Raw resume with the
+latest settings when the countdown ends.
 
 The service accepts email-shaped identifiers for compatibility, but stable
 internal ids or one-way hashes are preferred when you want less personal data
@@ -188,7 +205,7 @@ This makes aggressive edge caching appropriate. Avatar responses include:
   GET or HEAD returns `304 Not Modified` with no body.
 
 The one-day browser and one-year shared cache lifetimes are freshness limits,
-not retention guarantees. A miss can always be rendered again. Errors and
+not retention guarantees. A miss can always be rendered again. Redirects, errors and
 nonce-bearing HTML use `Cache-Control: no-store`. See [Cloudflare setup](CLOUDFLARE.md)
 for eligibility, the full query key, and how to verify edge hits.
 
@@ -222,6 +239,11 @@ proxies that overwrite or correctly append client IP headers; rate-limit state
 is intentionally sized for the real client IP space of the deployment. IPv6
 clients are grouped by `/64` for rate limiting so rotating interface addresses
 does not create a fresh quota.
+
+The [Cloudflare deployment profile](CLOUDFLARE.md#origin-and-visitor-addresses)
+requires zone-specific client authentication at Fluxheim. Use it behind
+Cloudflare so visitors do not share an edge server's quota. The base deployment
+is for direct traffic and ignores inbound client IP headers at Fluxheim.
 
 Do not proxy `/metrics` from a public listener. The endpoint is intended for
 local scraping only; a same-host reverse proxy can make the loopback peer check
@@ -400,8 +422,9 @@ cargo build --locked
 node --test scripts/smoke_browser.cjs
 ```
 
-This checks the gallery and preview, download contents, clipboard feedback,
-cross-origin image embeds, telemetry fields, and the mobile language menu.
+This checks the gallery and preview, quota countdown and recovery, download
+contents, clipboard feedback, cross-origin image embeds, telemetry fields,
+and the mobile language menu.
 
 Run the complete local gate, including SBOMs and reproducibility:
 

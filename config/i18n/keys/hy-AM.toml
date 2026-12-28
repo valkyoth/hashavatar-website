@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Ավատարների չափազանց շատ հարցումներ կան։ Նախադիտումներն ինքնաբերաբար կվերսկսվեն։"
 api = "API"
 cache = "Cache"
 cache_text = "long cache headers, հարմար Cloudflare-ի համար"

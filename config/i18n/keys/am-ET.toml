@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "በጣም ብዙ የአቫታር ጥያቄዎች ቀርበዋል። ቅድመ እይታዎች በራስ ሰር ይቀጥላሉ።"
 api = "API"
 cache = "Cache"
 cache_text = "ለ Cloudflare የሚስማሙ long cache headers"

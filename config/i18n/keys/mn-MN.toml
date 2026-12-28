@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Аватарын хүсэлт хэт олон байна. Урьдчилан харах горим автоматаар үргэлжилнэ."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare-д тохирсон long cache headers"

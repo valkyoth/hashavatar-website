@@ -37,6 +37,7 @@ direct_url = "Tiesioginis URL"
 machine_readable_api = "Mašinoms Skaitomas API"
 
 [preview]
+rate_limit = "Per daug užklausų dėl avatarų. Peržiūros bus automatiškai atnaujintos."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare tinkamos ilgos cache headers"

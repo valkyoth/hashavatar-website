@@ -37,6 +37,7 @@ direct_url = "Neposreden URL"
 machine_readable_api = "Strojno Berljiv API"
 
 [preview]
+rate_limit = "Preveč zahtev za avatarje. Predogledi se bodo nadaljevali samodejno."
 api = "API"
 cache = "Cache"
 cache_text = "dolgi cache headers prijazni do Cloudflare"

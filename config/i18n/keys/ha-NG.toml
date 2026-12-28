@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "An nemi hotunan avatar da yawa. Za a ci gaba da nuna samfura ta atomatik."
 api = "API"
 cache = "Cache"
 cache_text = "long cache headers da suka dace da Cloudflare"

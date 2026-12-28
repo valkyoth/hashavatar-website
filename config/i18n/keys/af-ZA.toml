@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Te veel avatarversoeke. Voorskoue sal outomaties hervat."
 api = "API"
 cache = "Cache"
 cache_text = "long cache headers wat by Cloudflare pas"

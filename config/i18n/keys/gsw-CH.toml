@@ -37,6 +37,7 @@ direct_url = "Direkti URL"
 machine_readable_api = "Maschinelesbari API"
 
 [preview]
+rate_limit = "Z vill Afraage für Avatare. D Vorschau gaht automatisch wiiter."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare-fründlichi Langzit-Cache-Header"

@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Gaaffiin avaataaraa baayʼateera. Agarsiisni duraa ofumaan itti fufa."
 api = "API"
 cache = "Cache"
 cache_text = "long cache headers kan Cloudflare waliin walsimu"

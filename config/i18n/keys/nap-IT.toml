@@ -37,6 +37,7 @@ direct_url = "URL Diretto"
 machine_readable_api = "API Leggibile D' 'A Macchina"
 
 [preview]
+rate_limit = "Troppe richieste 'e avatar. 'E primme viste ripartono 'a sole."
 api = "API"
 cache = "Cache"
 cache_text = "cache headers longhe e amiche 'e Cloudflare"

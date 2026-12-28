@@ -37,6 +37,7 @@ direct_url = "Doğrudan URL"
 machine_readable_api = "Makine Tarafından Okunabilir API"
 
 [preview]
+rate_limit = "Çok fazla avatar isteği gönderildi. Önizlemeler otomatik olarak devam edecek."
 api = "API"
 cache = "Önbellek"
 cache_text = "Cloudflare dostu uzun cache headers"

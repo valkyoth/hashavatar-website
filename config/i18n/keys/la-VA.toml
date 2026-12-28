@@ -37,6 +37,7 @@ direct_url = "URL directum"
 machine_readable_api = "API machinae legibile"
 
 [preview]
+rate_limit = "Nimiae sunt petitiones imaginum. Praevisiones sponte resumuntur."
 api = "API"
 cache = "Cache"
 cache_text = "capita cache longa Cloudflare apta"

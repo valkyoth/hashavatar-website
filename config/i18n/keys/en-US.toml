@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Too many avatar requests. Previews will resume automatically."
 api = "API"
 cache = "Cache"
 cache_text = "public images can be cached by browsers and CDNs"

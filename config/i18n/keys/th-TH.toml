@@ -37,6 +37,7 @@ direct_url = "URL โดยตรง"
 machine_readable_api = "API สำหรับเครื่องอ่าน"
 
 [preview]
+rate_limit = "มีคำขออวาตาร์มากเกินไป ตัวอย่างภาพจะแสดงต่อโดยอัตโนมัติ"
 api = "API"
 cache = "Cache"
 cache_text = "header cache อายุยาวที่เหมาะกับ Cloudflare"

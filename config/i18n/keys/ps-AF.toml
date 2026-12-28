@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "د اواتار غوښتنې ډېرې دي. مخکتنې به په اوتومات ډول بیا پیل شي."
 api = "API"
 cache = "Cache"
 cache_text = "د Cloudflare لپاره مناسب long cache headers"

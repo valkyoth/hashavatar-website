@@ -37,6 +37,7 @@ direct_url = "URL مستقیم"
 machine_readable_api = "API قابل خواندن برای ماشین"
 
 [preview]
+rate_limit = "تعداد درخواست‌های آواتار بیش از حد مجاز است. پیش‌نمایش‌ها خودکار از سر گرفته می‌شوند."
 api = "API"
 cache = "Cache"
 cache_text = "cache headers طولانی مناسب Cloudflare"

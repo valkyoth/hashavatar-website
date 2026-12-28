@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Avatar-eskaera gehiegi. Aurrebistak automatikoki berrabiaraziko dira."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare-rako egokiak diren long cache headers"

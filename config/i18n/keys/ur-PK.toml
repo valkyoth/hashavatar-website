@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "اوتار کے لیے بہت زیادہ درخواستیں آئی ہیں۔ پیش نظارے خود بخود دوبارہ شروع ہو جائیں گے۔"
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare-friendly long cache headers"

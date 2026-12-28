@@ -37,6 +37,7 @@ direct_url = "Bezpośredni URL"
 machine_readable_api = "API Czytelne Dla Maszyn"
 
 [preview]
+rate_limit = "Zbyt wiele żądań awatarów. Podglądy zostaną wznowione automatycznie."
 api = "API"
 cache = "Cache"
 cache_text = "długie cache headers przyjazne dla Cloudflare"

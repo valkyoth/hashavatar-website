@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Дархостҳои аватар аз ҳад зиёданд. Пешнамоишҳо ба таври худкор идома меёбанд."
 api = "API"
 cache = "Cache"
 cache_text = "long cache headers муносиб барои Cloudflare"

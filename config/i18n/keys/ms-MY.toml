@@ -37,6 +37,7 @@ direct_url = "URL Langsung"
 machine_readable_api = "API Boleh Dibaca Mesin"
 
 [preview]
+rate_limit = "Terlalu banyak permintaan avatar. Pratonton akan disambung semula secara automatik."
 api = "API"
 cache = "Cache"
 cache_text = "cache headers panjang yang sesuai untuk Cloudflare"

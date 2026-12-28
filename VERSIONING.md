@@ -14,14 +14,16 @@ pre-release renderer while preparing the next website release.
    available on a separate origin.
 2. Replace signed storage links with public WebP URLs or self-host the
    downloaded files. The website has no private image mode. The former
-   `/v1/avatar/link` route is gone, and `persist=true` or `redirect=true` on
-   query requests returns 400. Remove the old `HASHAVATAR_S3_*` environment
+   `/v1/avatar/link` route is gone. Remove `persist` and `redirect`, even when
+   set to false, and remove the old `HASHAVATAR_S3_*` environment
    variables. Existing stored objects remain under your control.
 3. Generate new links with `/v1/avatar.webp`. Include the ID, tenant and
    any custom options. Check representative images before switching traffic.
-   The older `/v1/avatar` and path-style routes now render **2.0** artwork.
+   Unknown and repeated parameters return 400. Path-style URLs take no query.
+   The older `/v1/avatar` and path-style routes redirect to **2.0** artwork.
+   Follow the `308` response or use the generator's full URL for a direct image.
    The `v1` URL prefix identifies the HTTP interface, not the renderer.
-4. Preserve the full query string at the edge. For URLs shared with 1.3,
+4. Preserve the full query string and its order at the edge. For URLs shared with 1.3,
    purge stale CDN entries or use new URLs. Browser caches may still hold
    previous responses. See [Cloudflare setup](CLOUDFLARE.md).
 

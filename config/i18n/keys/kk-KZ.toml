@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "Аватарға тым көп сұрау жіберілді. Алдын ала қарау автоматты түрде жалғасады."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare үшін қолайлы long cache headers"

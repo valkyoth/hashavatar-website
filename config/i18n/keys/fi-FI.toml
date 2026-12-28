@@ -37,6 +37,7 @@ direct_url = "Suora URL"
 machine_readable_api = "Koneellisesti luettava API"
 
 [preview]
+rate_limit = "Liikaa avatarpyyntöjä. Esikatselu jatkuu automaattisesti."
 api = "API"
 cache = "Välimuisti"
 cache_text = "Cloudflare-ystävälliset pitkän välimuistin headerit"

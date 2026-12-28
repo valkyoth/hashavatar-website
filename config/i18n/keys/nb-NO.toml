@@ -37,6 +37,7 @@ direct_url = "Direkte URL"
 machine_readable_api = "Maskinlesbart API"
 
 [preview]
+rate_limit = "For mange avatarforespørsler. Forhåndsvisningene fortsetter automatisk."
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare-vennlige cache-headere med lang levetid"

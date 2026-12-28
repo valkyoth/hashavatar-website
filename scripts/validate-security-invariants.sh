@@ -43,8 +43,12 @@ grep -q 'fn rate_limit_ip_identity' src/main.rs \
     || fail "IPv6 rate-limit prefix aggregation is missing"
 grep -q 'DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES)' src/main.rs \
     || fail "request body limit is missing"
-grep -q 'async fn telemetry_gate' src/main.rs \
-    || fail "pre-extraction telemetry rate limit is missing"
+grep -q 'async fn rate_limit_gate' src/main.rs \
+    || fail "pre-extraction route rate limit is missing"
+for route in Avatar OgImage Telemetry; do
+    grep -q "route_layer(quota(RateLimitRoute::$route))" src/main.rs \
+        || fail "pre-extraction rate limit missing for $route"
+done
 grep -q 'reqwest-rustls' Cargo.toml \
     || fail "OTLP HTTPS client feature is missing"
 if ! awk '

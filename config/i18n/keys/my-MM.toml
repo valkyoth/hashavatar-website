@@ -37,6 +37,7 @@ direct_url = "Direct URL"
 machine_readable_api = "Machine-Readable API"
 
 [preview]
+rate_limit = "ကိုယ်စားပြုပုံ တောင်းဆိုမှု များလွန်းနေပါသည်။ အစမ်းကြည့်ရှုမှုများ အလိုအလျောက် ပြန်စပါမည်။"
 api = "API"
 cache = "Cache"
 cache_text = "Cloudflare အတွက်သင့်တော်သော long cache headers"
