@@ -14,6 +14,73 @@ async function listen(server) {
   return "http://127.0.0.1:" + server.address().port;
 }
 
+async function startService(t, collector) {
+  const endpoint = collector && await listen(collector);
+  const reservation = http.createServer();
+  const base = await listen(reservation);
+  await new Promise(resolve => reservation.close(resolve));
+  const env = {
+    PUBLIC_WEBSITE_HOST: "127.0.0.1",
+    PORT: new URL(base).port,
+    HASHAVATAR_OTLP: endpoint ? "enabled" : "disabled",
+  };
+  if (endpoint) env.HASHAVATAR_OTLP_ENDPOINT = endpoint + "/v1/metrics";
+  const service = spawn(process.argv[2] || "target/debug/hashavatar-website", [], {
+    stdio: "inherit", env,
+  });
+  t.after(async () => {
+    if (service.pid && service.exitCode === null && service.signalCode === null) {
+      const exited = once(service, "exit");
+      service.kill();
+      await exited;
+    }
+    // Keep the collector alive for the final export during graceful shutdown.
+    collector?.close();
+  });
+  await once(service, "spawn");
+  for (let i = 0; i < 50; i++) {
+    if (service.exitCode !== null || service.signalCode !== null) {
+      throw new Error("Website exited before becoming ready: " + (service.exitCode ?? service.signalCode));
+    }
+    if (await fetch(base + "/healthz", { method: "HEAD" }).then(r => r.ok, () => false)) {
+      return { base, endpoint };
+    }
+    await delay(100);
+  }
+  throw new Error("Website did not become ready at " + base);
+}
+
+test("browser cache reuses canonical avatars across equivalent URLs", { timeout: 15000 }, async t => {
+  // The render counter is process-wide. Only this page may render on this service.
+  const { base } = await startService(t);
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(base + "/docs");
+
+  const renders = async () => {
+    const response = await fetch(base + "/metrics");
+    assert.equal(response.status, 200);
+    return (await response.json()).avatar_rendered_total;
+  };
+  assert.equal(await renders(), 0, "fresh service should have no avatar renders");
+  for (const [path, size, expectedRenders] of [
+    ["/v1/avatar.webp?id=cache-check&size=180", 180, 1],
+    ["/v1/avatar.webp?size=180&kind=CAT&id=%20cache-check%20", 180, 1],
+    ["/v1/avatar.webp?id=cache-check&size=240", 240, 2],
+    ["/v1/avatar?tenant=public&id=cache-check&size=180", 180, 2],
+  ]) {
+    const width = await page.evaluate(async path => {
+      const img = new Image();
+      img.src = path;
+      await img.decode();
+      return img.naturalWidth;
+    }, path);
+    assert.equal(width, size, path);
+    assert.equal(await renders(), expectedRenders, "origin render count for " + path);
+  }
+});
+
 test("generate, copy, download and embed a public avatar", { timeout: 45000 }, async t => {
   // Keep the telemetry collector and the embedding page on another local origin.
   const local = http.createServer((request, response) => {
@@ -26,28 +93,7 @@ test("generate, copy, download and embed a public avatar", { timeout: 45000 }, a
       response.end();
     }
   });
-  const endpoint = await listen(local);
-
-  const reservation = http.createServer();
-  const base = await listen(reservation);
-  await new Promise(resolve => reservation.close(resolve));
-  const service = spawn(process.argv[2] || "target/debug/hashavatar-website", [], {
-    stdio: "inherit",
-    env: {
-      PUBLIC_WEBSITE_HOST: "127.0.0.1",
-      PORT: new URL(base).port,
-      HASHAVATAR_OTLP: "enabled",
-      HASHAVATAR_OTLP_ENDPOINT: endpoint + "/v1/metrics",
-    },
-  });
-  t.after(async () => {
-    if (service.exitCode === null) {
-      const exited = once(service, "exit");
-      service.kill();
-      await exited;
-    }
-    local.close();
-  });
+  const { base, endpoint } = await startService(t, local);
   const browser = await chromium.launch({ channel: "chrome" });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1366, height: 960 } });
@@ -74,10 +120,6 @@ test("generate, copy, download and embed a public avatar", { timeout: 45000 }, a
       images.push(req.url());
     }
   });
-  for (let i = 0; i < 50; i++) {
-    if (await fetch(base + "/healthz").then(r => r.ok, () => false)) break;
-    await delay(100);
-  }
   await page.goto(base, { waitUntil: "networkidle" });
   const current = async () => new URL(await page.textContent("#avatar-url"));
   const preview = page.locator("#avatar-preview");
@@ -196,25 +238,6 @@ test("generate, copy, download and embed a public avatar", { timeout: 45000 }, a
   });
   await phone.goto(base, { waitUntil: "networkidle" });
   assert.equal(requests.length, 1, "defer offscreen gallery");
-  // Verify cache reuse at the origin, not just the presence of cache headers.
-  const counts = await phone.evaluate(async () => {
-    const renders = async () => (await (await fetch("/metrics")).json()).avatar_rendered_total;
-    const initial = await renders();
-    const deltas = [];
-    for (const path of [
-      "/v1/avatar.webp?id=cache-check&size=180",
-      "/v1/avatar.webp?size=180&kind=CAT&id=%20cache-check%20",
-      "/v1/avatar.webp?id=cache-check&size=240",
-      "/v1/avatar?tenant=public&id=cache-check&size=180",
-    ]) {
-      const img = new Image();
-      img.src = path;
-      await img.decode();
-      deltas.push([img.naturalWidth, (await renders()) - initial]);
-    }
-    return deltas;
-  });
-  assert.deepEqual(counts, [[180, 1], [180, 1], [240, 2], [180, 2]]);
   requests.length = 0;
   await phone.fill("#identity", "界".repeat(171));
   await delay(500);

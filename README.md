@@ -413,7 +413,7 @@ scripts/smoke_local.sh
 ```
 
 Optional browser regression test (Node.js 22+, Chrome and `playwright-core`).
-It runs a temporary loopback service and local collector. No external account
+It runs temporary loopback services and a local collector. No external account
 or browser extension is needed. With `playwright-core` already available to
 Node, run:
 
@@ -424,7 +424,8 @@ node --test scripts/smoke_browser.cjs
 
 This checks the gallery and preview, quota countdown and recovery, download
 contents, clipboard feedback, cross-origin image embeds, telemetry fields,
-and the mobile language menu.
+and the mobile language menu. A separate service verifies browser cache reuse
+so gallery requests cannot affect the exact render counts.
 
 Run the complete local gate, including SBOMs and reproducibility:
 
